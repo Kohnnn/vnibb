@@ -417,7 +417,7 @@ export function WidgetWrapper({
     const isFundamentalAnalysis = widgetType === 'fundamental_analysis';
     const priceChartScope = usePriceChartScope(displaySymbol, currentWidget?.config, isDashboardPriceChart && !isCollapsed);
     const { request: chartRequest, controls: chartControls } = priceChartScope;
-    const usesSymbolScopedHistory = widgetType === 'atr_regime';
+    const usesSymbolScopedHistory = widgetType === 'atr_regime' || widgetType === 'gap_fill_stats';
     const internalData = useMemo(() => {
         if (referenceWidgetType) {
             const scope = readWidgetRuntime(publishedData)?.requestScope;
