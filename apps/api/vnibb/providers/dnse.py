@@ -1,214 +1,237 @@
-"""Pure transforms and request construction for supplied DNSE market data.
+"""Authenticated DNSE LightSpeed API client (signed REST).
 
-This module never acquires data or credentials. Documented numeric units,
-adjustment basis and session finality remain unverified.
+Credentials are read from Settings only; nothing here enables acquisition on its
+own. Callers must opt in explicitly (`dnse_enabled=true`), which keeps #168
+source-permission gating at the configuration boundary.
+
+Signing contract (developers.dnse.com.vn/docs/guide/intro/authentication):
+``HMAC-SHA256(secret, "(request-target): <method> <path>\\ndate: <RFC1123>\\nnonce: <hex>")``
+base64-encoded, with ``+``/``/``/``=`` percent-encoded, sent in ``X-Signature``.
+The date is signed verbatim, so DNSE rejects clocks skewed beyond ±1 minute.
+
+No credential ever leaves this module (#231): the API key, the secret and the
+``X-Signature`` header value are all credential-equivalent, so error messages
+carry only the HTTP status and the upstream error *code* (``OA-401``), never a
+response body, and this module logs neither.
 """
 
 from __future__ import annotations
 
-import math
+import base64
+import hashlib
+import hmac
+import logging
 import re
-from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta, timezone
-from typing import Literal
+import urllib.parse
+from datetime import UTC, datetime
+from email.utils import format_datetime
+from math import isfinite
+from typing import Any
+from uuid import uuid4
 
-from vnibb.providers.dnse_request import dnse_request as dnse_request
-from vnibb.providers.dnse_types import (
-    HistoryObservation,
-    ListingAssembly,
-    ListingObservation,
-    PriceObservation,
-    ProviderError,
-    QuoteObservation,
-    UnavailableCapability,
-)
-from vnibb.providers.dnse_validation import integer as _integer
-from vnibb.providers.dnse_validation import symbol as _symbol
+import httpx
 
-_HISTORY_COLUMNS = ("t", "o", "h", "l", "c", "v")
-_TRADE_NUMBERS = ("matchPrice", "avgPrice", "grossTradeAmount", "highestPrice", "lowestPrice", "openPrice")
-_TRADE_INTEGERS = ("matchQtty", "totalVolumeTraded")
-_TRADE_TEXT = ("marketId", "boardId", "isin", "symbol", "side")
-_INSTRUMENT_TEXT = ("symbol", "marketId", "securityGroupId", "symbolType", "listedDate", "shortName", "name")
+from vnibb.core.config import settings
+from vnibb.core.exceptions import ProviderError
 
+logger = logging.getLogger(__name__)
 
-def _number(value, field):
-    try:
-        valid = not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
-    except OverflowError:
-        valid = False
-    if not valid:
-        raise ValueError(f"Malformed DNSE {field}")
+DNSE_BASE_URL = "https://openapi.dnse.com.vn"
+DNSE_TIMEOUT_SECONDS = 20.0
+_OHLC_SERIES = ("o", "h", "l", "c", "v")
+# DNSE's documented error shape is ``OA-<3 digits>`` (e.g. ``OA-400``, ``OA-401``).
+# Anything else is dropped rather than sanitised: this string is persisted into a
+# durable receipt, and a permissive class would let a body smuggle a 32-char
+# opaque token through. Widen only with evidence of another documented prefix.
+_ERROR_CODE = re.compile(r"OA-\d{3}")
 
 
-def _object(value, field):
-    if not isinstance(value, dict):
-        raise ValueError(f"Malformed DNSE {field}")
-    return value
+class DNSEConfigError(ProviderError):
+    """Raised when DNSE is requested but not configured or not enabled.
+
+    ``reason`` is a stable token, not prose: it is what a receipt records, so it
+    must not grow detail later (the message is for humans, this is for the DB).
+    """
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message, "dnse")
+        self.reason = reason
 
 
-def _observation(symbol: str, raw: Mapping[object, object]) -> PriceObservation:
+DNSE_DISABLED = "dnse_disabled"
+DNSE_CREDENTIALS_MISSING = "dnse_credentials_missing"
+
+
+def _credentials() -> tuple[str, str]:
+    if not settings.dnse_enabled:
+        raise DNSEConfigError(
+            "DNSE acquisition is disabled; set DNSE_ENABLED=true once source permission is recorded",
+            DNSE_DISABLED,
+        )
+    key = (settings.dnse_api_key or "").strip()
+    secret = (settings.dnse_api_secret or "").strip()
+    if not key or not secret:
+        raise DNSEConfigError(
+            "DNSE_API_KEY / DNSE_API_SECRET are not configured", DNSE_CREDENTIALS_MISSING
+        )
+    return key, secret
+
+
+def ensure_configured() -> None:
+    """Raise ``DNSEConfigError`` unless acquisition is enabled and credentialed.
+
+    Callers use this to refuse a whole run up front, before any per-symbol work.
+    """
+    _credentials()
+
+
+def build_signature(
+    secret: str, method: str, path: str, date_value: str, nonce: str
+) -> tuple[str, str]:
+    """Return ``(headers_list, encoded_signature)`` for a signed request."""
+    headers_list = "(request-target) date"
+    signing_string = (
+        f"(request-target): {method.lower()} {path}\ndate: {date_value}\nnonce: {nonce}"
+    )
+    digest = hmac.new(
+        secret.encode("utf-8"), signing_string.encode("utf-8"), hashlib.sha256
+    ).digest()
+    encoded = base64.b64encode(digest).decode("ascii")
+    # Only + / = are percent-encoded; the rest of the base64 stays literal.
+    return headers_list, encoded.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+
+
+def _signed_headers(key: str, secret: str, method: str, path: str) -> dict[str, str]:
+    date_value = format_datetime(datetime.now(UTC))
+    nonce = uuid4().hex
+    headers_list, signature = build_signature(secret, method, path, date_value, nonce)
     return {
-        "symbol": symbol,
-        "source": "DNSE",
-        "price_source": "dnse_unknown",
-        "price_unit": "unknown",
-        "unavailable_reason": "unverified_price_volume_value_units",
-        "raw_data": dict(raw),
-        "open": None, "high": None, "low": None, "close": None,
-        "price": None, "volume": None, "value": None,
+        "Date": date_value,
+        "X-Signature": (
+            f'Signature keyId="{key}",algorithm="hmac-sha256",headers="{headers_list}",'
+            f'signature="{signature}",nonce="{nonce}"'
+        ),
+        "x-api-key": key,
+        "version": settings.dnse_api_version,
     }
 
 
-def dnse_history(symbol: str, payload: object) -> list[HistoryObservation]:
-    """Return supplied bars in order; no canonical value is asserted."""
-    symbol = _symbol(symbol)
-    envelope = _object(payload, "history")
-    if "symbol" in envelope and _symbol(envelope["symbol"]) != symbol:
-        raise ValueError("DNSE symbol mismatch")
-    columns = [envelope.get(field) for field in _HISTORY_COLUMNS]
-    if any(not isinstance(column, list) for column in columns) or len({len(column) for column in columns}) != 1:
-        raise ValueError("Malformed DNSE history arrays")
-    next_time = _integer(envelope.get("nextTime"), "nextTime")
-    if not columns[0] and next_time != 0:
-        raise ValueError("DNSE history unavailable: empty nonterminal page")
-    rows = []
-    for values in zip(*columns, strict=True):
-        raw: dict[object, object] = dict(zip(_HISTORY_COLUMNS, values, strict=True))
-        timestamp = _integer(raw["t"], "timestamp")
-        _integer(raw["v"], "volume")
-        for field in ("o", "h", "l", "c"):
-            _number(raw[field], field)
-        try:
-            observed = datetime.fromtimestamp(timestamp, UTC)
-        except (ValueError, OverflowError, OSError):
-            raise ValueError("Malformed DNSE timestamp") from None
-        row: HistoryObservation = {
-            **_observation(symbol, raw), "t": timestamp, "time": observed, "nextTime": next_time,
-        }
-        rows.append(row)
-    return rows
+def _error_code(response: httpx.Response) -> str:
+    """Return the upstream error ``code`` only, or ``""`` when it is unusable.
 
-
-def dnse_quote(symbol: str, payload: object) -> QuoteObservation:
-    """Return one unambiguous latest executed trade, not a bid/ask quote."""
-    symbol = _symbol(symbol)
-    envelope = _object(payload, "trades")
-    trades = envelope.get("trades")
-    if not isinstance(trades, list):
-        raise ValueError("Malformed DNSE trades")
-    if len(trades) != 1:
-        raise ValueError("DNSE quote unavailable: empty or ambiguous trades")
-    trade = _object(trades[0], "trade")
-    if _symbol(trade.get("symbol")) != symbol:
-        raise ValueError("DNSE symbol mismatch")
-    if not isinstance(trade.get("boardId"), str) or not trade["boardId"].strip():
-        raise ValueError("DNSE quote unavailable: missing board")
-    for field in _TRADE_TEXT:
-        if field in trade and not isinstance(trade[field], str):
-            raise ValueError(f"Malformed DNSE {field}")
-    if "side" in trade and trade["side"] not in {"BUY", "SELL", "UNSPECIFIED"}:
-        raise ValueError("Malformed DNSE side")
-    for field in _TRADE_NUMBERS:
-        if field in trade or field == "matchPrice":
-            _number(trade.get(field), field)
-    for field in _TRADE_INTEGERS:
-        if field in trade:
-            _integer(trade[field], field, bits=32)
-    timestamp = trade.get("time")
-    if not isinstance(timestamp, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?: \(GMT\+7\))?", timestamp):
-        raise ValueError("Malformed DNSE trade time")
+    Whatever this returns is copied into the ``sync_status`` receipt, so nothing
+    else from the body survives: no message, no echoed request context.
+    """
     try:
-        observed = datetime.strptime(timestamp.removesuffix(" (GMT+7)"), "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone(timedelta(hours=7)))
+        payload = response.json()
     except ValueError:
-        raise ValueError("Malformed DNSE trade time") from None
-    return {**_observation(symbol, trade), "boardId": trade["boardId"], "time": observed}
+        return ""
+    code = str(payload.get("code") or "") if isinstance(payload, dict) else ""
+    return code if _ERROR_CODE.fullmatch(code) else ""
 
 
-def dnse_listing(payload: object) -> list[ListingObservation]:
-    """Return identities from one supplied page, not a complete universe."""
-    envelope = _object(payload, "instruments")
-    data = envelope.get("data")
-    if not isinstance(data, list):
-        raise ValueError("Malformed DNSE instruments data")
-    total = _integer(envelope.get("total"), "total", bits=32)
-    page = _integer(envelope.get("page"), "page", bits=32)
-    page_size = _integer(envelope.get("pageSize"), "pageSize", bits=32)
-    if total < 0 or page < 1 or page_size < 1:
-        raise ValueError("Malformed DNSE page metadata")
-    page_count = max(1, (total + page_size - 1) // page_size)
-    if page > page_count:
-        raise ValueError("Malformed DNSE page metadata")
-    expected = min(page_size, max(0, total - (page - 1) * page_size))
-    if len(data) != expected:
-        raise ValueError("Malformed DNSE page length")
-    rows: list[ListingObservation] = []
-    identities = set()
-    for item in data:
-        item = _object(item, "instrument")
-        for field in _INSTRUMENT_TEXT:
-            if field in item and not isinstance(item[field], str):
-                raise ValueError(f"Malformed DNSE {field}")
-        if "indexName" in item and (not isinstance(item["indexName"], list) or any(not isinstance(name, str) for name in item["indexName"])):
-            raise ValueError("Malformed DNSE indexName")
-        symbol = _symbol(item.get("symbol"))
-        market = item.get("marketId")
-        if not isinstance(market, str) or not market.strip():
-            raise ValueError("Malformed DNSE marketId")
-        identity = (symbol, market.strip().upper())
-        if identity in identities:
-            raise ValueError("Duplicate DNSE instrument identity")
-        identities.add(identity)
-        rows.append({"source": "DNSE", "symbol": symbol, "marketId": market, "raw_data": dict(item), "total": total, "page": page, "pageSize": page_size})
+def _status_error(path: str, response: httpx.Response) -> ProviderError:
+    code = _error_code(response)
+    detail = f" ({code})" if code else ""
+    return ProviderError(f"DNSE {path} returned HTTP {response.status_code}{detail}", "dnse")
+
+
+async def dnse_get(path: str, params: dict[str, Any] | None = None) -> Any:
+    """GET a DNSE endpoint and return decoded JSON; raises ``ProviderError`` otherwise."""
+    key, secret = _credentials()
+    query = {name: value for name, value in (params or {}).items() if value is not None}
+    url = f"{DNSE_BASE_URL}{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
+    try:
+        async with httpx.AsyncClient(timeout=DNSE_TIMEOUT_SECONDS) as client:
+            response = await client.get(url, headers=_signed_headers(key, secret, "GET", path))
+    except httpx.HTTPError as exc:
+        # Keep only the exception type: an httpx error renders the full request
+        # URL, and `from exc` would keep that reachable through __cause__ in a
+        # standard traceback. Same for a JSON decode error, whose message quotes
+        # the offending body text verbatim.
+        raise ProviderError(
+            f"DNSE request failed for {path} ({type(exc).__name__})", "dnse"
+        ) from None
+    if response.status_code != 200:
+        raise _status_error(path, response)
+    try:
+        return response.json()
+    except ValueError:
+        raise ProviderError(f"DNSE {path} returned a non-JSON body", "dnse") from None
+
+
+def parse_ohlc(payload: Any, *, price_unit: str) -> list[dict[str, Any]]:
+    """Map a DNSE OHLC columnar payload to row dicts in the given unit.
+
+    DNSE returns parallel arrays keyed t/o/h/l/c/v with ``t`` in epoch seconds
+    at 09:00 ICT, i.e. the session date. Nothing is rescaled here beyond the
+    caller-declared unit, so a mis-declared unit cannot masquerade as VND.
+
+    Shape is checked before indexing: a short or missing column is a provider
+    contract violation and raises ``ProviderError``, never an ``IndexError``.
+    """
+    if not isinstance(payload, dict):
+        raise ProviderError("DNSE OHLC payload is not an object", "dnse")
+    times = payload.get("t")
+    times = [] if times is None else times
+    if not isinstance(times, list):
+        raise ProviderError("DNSE OHLC 't' column is not a list", "dnse")
+    columns: dict[str, list[Any]] = {}
+    for name in _OHLC_SERIES:
+        values = payload.get(name)
+        values = [] if values is None else values
+        if not isinstance(values, list):
+            raise ProviderError(f"DNSE OHLC '{name}' column is not a list", "dnse")
+        if len(values) != len(times):
+            raise ProviderError(
+                f"DNSE OHLC columns disagree: 't' has {len(times)} rows, "
+                f"'{name}' has {len(values)}",
+                "dnse",
+            )
+        columns[name] = values
+    rows: list[dict[str, Any]] = []
+    for index, stamp in enumerate(times):
+        # Anything wrong with one row is a provider contract violation reported as
+        # ProviderError: OverflowError (t = 10**100), OSError (out-of-range epoch),
+        # a non-finite price, or a non-numeric cell must not abort the whole run as
+        # an uncaught TypeError/IndexError/OverflowError.
+        try:
+            session = datetime.fromtimestamp(int(stamp), UTC).date()
+            open_, high, low, close = (float(columns[name][index]) for name in ("o", "h", "l", "c"))
+        except (TypeError, ValueError, OverflowError, OSError):
+            raise ProviderError(f"DNSE OHLC row {index} is not numeric", "dnse") from None
+        if not all(isfinite(value) for value in (open_, high, low, close)):
+            raise ProviderError(f"DNSE OHLC row {index} has a non-finite price", "dnse")
+        raw_volume = columns["v"][index]
+        # A missing cell is not observed zero volume: reject it, so "OHLCV is
+        # never synthesised" stays true for the volume column too.
+        if raw_volume is None or raw_volume == "":
+            raise ProviderError(f"DNSE OHLC row {index} has no volume", "dnse")
+        try:
+            volume = int(raw_volume)
+        except (TypeError, ValueError, OverflowError):
+            raise ProviderError(f"DNSE OHLC row {index} has a non-integer volume", "dnse") from None
+        if volume < 0:
+            raise ProviderError(f"DNSE OHLC row {index} has a negative volume", "dnse")
+        rows.append({
+            "time": session,
+            "open": open_,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": volume,
+            "price_unit": price_unit,
+            "price_source": "dnse",
+        })
     return rows
 
 
-def dnse_assemble_pages(pages: object) -> ListingAssembly:
-    """Assemble a bounded, complete set of supplied instrument pages only."""
-    # ponytail: cap in-memory assembly at 1000 pages; use a streaming contract if needed.
-    if not isinstance(pages, list) or not 1 <= len(pages) <= 1000:
-        raise ValueError("Malformed DNSE pages")
-    by_page, identities = {}, set()
-    total = page_size = 0
-    for index, payload in enumerate(pages):
-        rows = dnse_listing(payload)
-        if index == 0:
-            total, page_size = payload["total"], payload["pageSize"]
-        if payload["total"] != total or payload["pageSize"] != page_size:
-            raise ValueError("Conflicting DNSE page metadata")
-        page = payload["page"]
-        if page in by_page:
-            raise ValueError("Duplicate DNSE page")
-        for row in rows:
-            identity = (row["symbol"], row["marketId"].strip().upper())
-            if identity in identities:
-                raise ValueError("Duplicate DNSE instrument identity")
-            identities.add(identity)
-        by_page[page] = rows
-    if set(by_page) != set(range(1, len(by_page) + 1)):
-        raise ValueError("Missing DNSE instrument pages")
-    rows = [row for page in sorted(by_page) for row in by_page[page]]
-    if len(rows) != total:
-        raise ValueError("Incomplete DNSE instrument pages")
-    return {"data": rows, "total": total, "pageSize": page_size, "pages": len(by_page), "pagination_complete": True}
-
-
-def dnse_error(status: int, error_code: str | None = None) -> ProviderError:
-    """Classify an explicitly supplied failure without retaining its body."""
-    _integer(status, "status", bits=32)
-    if not 400 <= status <= 599 or (error_code is not None and not isinstance(error_code, str)):
-        raise ValueError("Malformed DNSE error")
-    reason: Literal["rate_limited", "quota_exceeded", "forbidden", "authentication_failed", "provider_error", "request_rejected"] = (
-        "rate_limited" if status == 429 else
-        "quota_exceeded" if status == 403 and error_code == "OA-401" else
-        "forbidden" if status == 403 else
-        "authentication_failed" if status == 401 else
-        "provider_error" if status >= 500 else "request_rejected"
+async def fetch_daily_bars(
+    symbol: str, start: str, end: str, *, asset_type: str = "stock"
+) -> list[dict[str, Any]]:
+    """Daily OHLC rows for ``symbol``; prices stay in DNSE's thousand-VND unit."""
+    payload = await dnse_get(
+        "/price/ohlc",
+        {"type": asset_type, "symbol": symbol.upper(), "resolution": "1D", "from": start, "to": end},
     )
-    return {"source": "DNSE", "status": status, "reason": reason}
-
-
-def dnse_unavailable(capability: str) -> UnavailableCapability:
-    if not isinstance(capability, str) or not capability.strip():
-        raise ValueError("Malformed DNSE capability")
-    return {"source": "DNSE", "capability": capability, "available": False, "reason": "not_available_from_offline_adapter"}
+    return parse_ohlc(payload, price_unit="THOUSAND_VND")

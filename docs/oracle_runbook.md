@@ -894,114 +894,62 @@ Pass/fail rule:
 - PASS: all five checks are within thresholds
 - FAIL: any single threshold is exceeded or paid shape usage appears
 
-## DNSE acquisition hold and key custody
+## DNSE daily-bar import (bounded, operator-run, off by default)
 
-DNSE source-use rights are unknown (#232), and #168 has not accepted them.
-The local import command refuses unconditionally in every environment before
-reading provider credentials, importing application or provider modules,
-connecting to a provider, opening a database session, or writing a receipt.
-`--help` and `-h` alone show the acquisition hold and exit 0; all other
-invocations, with or without arguments, refuse and exit 2. This is not an
-import implementation. Offline DNSE transforms accept explicitly supplied
-in-memory payloads through the provider port; they do not install a live client,
-load fixtures, read credentials, register a scheduler or perform I/O.
-`DNSE_ENABLED` or any other environment flag cannot bypass the hold.
-Never run the held published #239 candidate: its flag-enabled path is unsafe.
+DNSE LightSpeed API access is signed REST (`X-Signature` = HMAC-SHA256 over
+`(request-target)`, `Date` and a per-request `nonce`; a clock more than ±1 minute
+off is rejected). The provider lives in `apps/api/vnibb/providers/dnse.py` and is
+**disabled by default**: `dnse_get` refuses to run unless `DNSE_ENABLED=true`.
 
-The rendered [official OHLC schema](https://developers.dnse.com.vn/docs/dnse/get-ohlc-history/)
-defines `t/o/h/l/c/v`, with `t` and `nextTime` in Unix seconds and `nextTime=0`
-meaning no further page. It does not establish currency/volume units, adjustment
-basis, request-bound inclusion or session finality. The rendered
-[instruments schema](https://developers.dnse.com.vn/docs/dnse/get-instruments/)
-provides page/total metadata and listing identity;
-[latest executed trades](https://developers.dnse.com.vn/docs/dnse/get-latest-trades/)
-provide board identity and `GMT+7` observation times, not verified monetary units.
-Preserve those distinctions: page exhaustion is not a complete trading session,
-a listing page is not an entitled universe, and unknown-unit prices stay null.
-Financials, ratios, news and other unmatched capabilities remain HOLD.
+Data-use rights are **unknown, not granted**: #232 records DNSE's terms as "Not
+found / Unknown" and #168 still requires a recorded storage and public-serving
+permission. This runbook documents the mechanism only; running it is an operator
+decision that needs that permission recorded first.
 
-Any future daily-bar importer must demonstrate that bounded replay cannot
-overwrite or restamp existing bars and that receipts never include credentials
-or upstream response bodies. The proposed `dnse_vnd` label is not evidence of
-currency or scale. None of these criteria changes today's acquisition hold.
+What the import does, and does not, do:
 
-The pure request helper follows official SDK commit
-`aa55a5117de2534707bca6165b6738e1cc6fc6a4`, version `2026-07-23`, path-only signing
-and `Date`. The rendered endpoint schema instead names `X-Aux-Date`; that
-discrepancy must be resolved before any future live client is reviewed. Request
-construction is inert and accepts explicit test values only; it is not a client
-or authorization to supply real keys.
+- Writes only `stock_prices` rows with `source='dnse_vnd'`, interval `1D`.
+- Prices arrive in thousand VND and are scaled once to VND through
+  `vnibb.core.price_units`; `value`/`adj_close` stay NULL (DNSE publishes no
+  turnover). A bar whose price is NaN/Infinity, whose session timestamp is out of
+  range, or whose `volume` is missing, negative or non-integer is rejected as a
+  provider error rather than repaired: nothing is synthesised, so an absent volume
+  never becomes an observed zero.
+- Inserts are `ON CONFLICT DO NOTHING` on `(symbol, time, interval)`: an existing
+  Vietcap or prior bar is never overwritten, restamped, or deleted.
+- Publishes `sync_status` rows (`sync_type='dnse_daily_prices'`): exactly one per
+  run with the symbol list, window, imported/skipped counts and per-symbol error
+  codes, and one `status='failed'` row when the run is refused before it starts
+  (disabled or unconfigured client), whose `additional_data.refused` is a stable
+  token (`dnse_disabled` / `dnse_credentials_missing`). Error text is a status and
+  a short documented code, never an upstream response body or credential.
+- Does not register a scheduler job, does not touch Mongo envelopes, and reports
+  unknown tickers as `symbol_not_in_stocks` instead of inventing `stocks` rows.
 
-Offline acceptance uses hand-built fixtures and existing tests:
+Run it bounded, from the release checkout on the host whose database you mean:
 
 ```bash
-PYTHONPATH=apps/api python -m pytest -q \
-  apps/api/tests/test_providers/test_dnse_offline.py \
-  apps/api/tests/test_core/test_dnse_port.py \
-  apps/api/tests/test_core/test_market_data_port.py \
-  apps/api/tests/test_services/test_dnse_safety.py
+umask 077
+DNSE_ENABLED=true PYTHONPATH=apps/api python apps/api/scripts/import_dnse_daily.py \
+  --symbols VNM,FPT --start 2026-10-01 --end 2026-11-10 \
+  > "$PRIVATE_EVIDENCE/dnse-import.$(date -u +%Y%m%dT%H%M%SZ).json"
 ```
 
-Run from an isolated checkout with an empty test home/environment and external
-network denied. For real-store replay, supply only disposable loopback
-`POSTGRES_CONTRACT_DATABASE_URL`, `MONGODB_CONTRACT_URL` (and
-`REDIS_CONTRACT_URL` for cache preservation), set `POSTGRES_CONTRACT=1`, and run
-`apps/api/tests/test_contract/test_dnse_offline_admission.py`. Never substitute
-production URLs. These checks prove refusal/retention contracts, not authorized
-DNSE ingestion or old/new data parity. Do not select DNSE for legacy operations,
-remove vnstock, enable schedulers, push an auto-deployed branch or redeploy until
-source semantics, rights, custody, recovery and full consumer acceptance are met.
+Exit code 0 = every requested symbol completed; 1 = partial (per-symbol reasons
+are in the JSON); 2 = refused, meaning the client is disabled or unconfigured, in
+which case the reason is printed to stderr and a `status='failed'` receipt is still
+written. A rerun of the same window is idempotent and returns `imported: 0`, which
+is the cheap proof that the receipt is honest.
 
-**Operator-only custody, not an acquisition authorization.** If credentials are
-issued, create the private store without truncating an existing file. The root
-process must perform the existence-sensitive creation because an unprivileged
-operator cannot traverse a root-owned `0700` directory:
+**Rate limiting gap (accepted).** DNSE's OHLC allowance is 50,000/hour and
+100,000/day per API key. The client issues one GET per symbol per run and does
+not throttle. The boring choice here is to document the gap rather than add a
+sleep-and-budget layer: the documented invocation is a bounded, operator-run list
+of named symbols, so a full allowance needs ~50,000 symbols in one invocation —
+the universe is ~1,700. If this ever becomes a scheduled sweep, add a sequential
+token-bucket guard in `dnse.py` keyed on `X-RateLimit-*` headers and revisit the
+scheduler decision with the permission record.
 
-```bash
-sudo install -d -m 0700 /etc/vnibb
-sudo sh -c 'umask 077; touch /etc/vnibb/provider-keys.env'
-sudo chown root:root /etc/vnibb/provider-keys.env
-sudo chmod 0600 /etc/vnibb/provider-keys.env
-```
-
-The operator may privately edit only `DNSE_API_KEY` and `DNSE_API_SECRET` in
-place using `sudo -e /etc/vnibb/provider-keys.env`; never paste values into a
-terminal command, ticket, chat, log, image, or test. Editing or rotating one key
-must preserve all other entries, including `FINHAY_API_KEY`. Test the creation
-procedure using a disposable protected directory and invented sentinel, without
-reading or printing existing credentials. The `touch` command creates only if
-absent; unlike installing `/dev/null`, rerunning it does not truncate a file.
-
-This is custody only: the current Compose configuration does **not** load
-`/etc/vnibb/provider-keys.env`. `deployment/env.oracle` is a service-level
-env-file shared with API, MCP, scheduler, migration and Caddy; putting provider
-keys there would disclose them to unrelated services. Do not add keys to that
-file or claim a restart delivers this custody file. Any future delivery and
-rotation/recreation procedure needs a separately reviewed least-privilege mount,
-private rollback material, and authorized deployment; it must not bypass the
-source-use gate. A credential or successful registration alone grants no data
-storage, redistribution, or acquisition rights.
-
-Before committing provider-related changes, use the repository's staged-only
-Gitleaks hook. Install Gitleaks 8.30.1 and `pre-commit` on the developer's PATH,
-then opt in for this checkout with `pre-commit install`; the configuration does
-not install or enable itself. Run its standalone synthetic regression with
-`python scripts/security/test_gitleaks_precommit.py`. It creates a disposable
-index and checks rejection/redaction without real credentials. The rule covers
-non-empty `DNSE_API_KEY`, `DNSE_API_SECRET`, `FINHAY_API_KEY` and
-`FINHAY_API_SECRET` assignments, including low-entropy values and placeholders;
-keep examples empty instead of allowlisting provider names. Staged safe content
-must pass even when unrelated secrets exist only outside the index. CI retains
-the history scan; neither scan proves image-layer or live-container secrecy.
-
-The offline candidate uses hand-built synthetic fixtures, not source observations
-or PR #239 history. Normal imports of the provider package, DNSE module and
-market-data port, including explicit DNSE transform resolution, remain cold.
-Resolving legacy or FHSC exports (including wildcard imports) may initialize
-their existing application configuration; that path is not credential-read-free.
-Prior #239 history may contain disclosed source data: it remains
-held and must not be republished until private rights/incident review and an
-approved history-remediation decision.
 
 ## Read-only database readiness census (#167)
 
