@@ -41,6 +41,8 @@ export interface ExportProvenance {
   /** True only when the admitted observation is the expected closed session. */
   expectedClosedSession?: boolean;
   observationStatus?: WidgetObservationStatus;
+  /** User-facing analytical withholding reason, not a raw upstream error. */
+  admissionReason?: string;
   refreshStatus?: WidgetRefreshStatus;
   intraday?: IntradayProvenance;
   adjustmentMode?: string;
@@ -120,6 +122,7 @@ function provenanceEntries(input: ExportProvenance) {
     ['covered_trade_count', 'Trades in covered session', resolved.intraday?.coveredWindow?.trade_count],
     ['covered_session_basis', 'Coverage evidence', resolved.intraday?.coveredWindow?.basis],
     ['observation_status', 'Observations', resolved.observationStatus],
+    ['admission_reason', 'Admission reason', resolved.admissionReason],
     ['refresh_status', 'Refresh', resolved.refreshStatus],
     ['failure_kind', 'Failure kind', resolved.failureKind],
     ['adjustment_mode', 'Adjustment mode', resolved.adjustmentMode],

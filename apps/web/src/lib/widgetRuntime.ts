@@ -36,6 +36,7 @@ export interface WidgetRuntimeInput {
   marketClosed?: boolean
   expectedClosedSession?: boolean
   observationStatus?: ExportProvenance['observationStatus']
+  admissionReason?: ExportProvenance['admissionReason']
   refreshStatus?: ExportProvenance['refreshStatus']
   intraday?: ExportProvenance['intraday']
   adjustmentMode?: string
@@ -108,6 +109,7 @@ export function buildWidgetRuntime(input: WidgetRuntimeInput): WidgetDataPayload
     marketClosed: input.marketClosed,
     expectedClosedSession: input.expectedClosedSession,
     observationStatus: input.observationStatus,
+    admissionReason: input.admissionReason,
     refreshStatus: input.refreshStatus,
     intraday: input.intraday,
     localOnly: input.derived || undefined,
