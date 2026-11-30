@@ -8,6 +8,7 @@ for Vietnam-listed stocks using the vnstock library.
 import asyncio
 import logging
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
@@ -18,7 +19,13 @@ from vnibb.core.exceptions import (
     ProviderError,
     ProviderTimeoutError,
 )
-from vnibb.core.price_units import PriceUnit, history_price_records, is_index_symbol, normalize_price_record
+from vnibb.core.price_units import (
+    PriceUnit,
+    history_price_records,
+    is_index_symbol,
+    normalize_price_record,
+)
+from vnibb.providers.base import BaseFetcher
 from vnibb.providers.vnstock.runtime import run_reference_provider, validate_source
 
 logger = logging.getLogger(__name__)
@@ -167,7 +174,7 @@ class EquityHistoricalData(BaseModel):
     }
 
 
-from vnibb.core.retry import vnstock_cb, circuit_breaker
+from vnibb.core.retry import circuit_breaker, vnstock_cb
 
 
 class HistoricalProviderRows(list[EquityHistoricalData]):
