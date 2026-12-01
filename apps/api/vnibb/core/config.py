@@ -188,7 +188,9 @@ class Settings(BaseSettings):
     big_order_threshold_vnd: float = 10_000_000_000
     # DNSE LightSpeed API. Off by default: #232 records DNSE's data-use rights as
     # unknown, so acquisition stays off until an operator records permission that
-    # covers storage and public redisplay.
+    # covers storage and public redisplay. DNSE_ENABLED is not an authorization
+    # override; the provider and operator entrypoint refuse without that record.
+    # No scheduler wiring or new operator setting is introduced for DNSE.
     dnse_enabled: bool = False
     dnse_api_key: Optional[str] = Field(default=None, repr=False, exclude=True)
     dnse_api_secret: Optional[str] = Field(default=None, repr=False, exclude=True)

@@ -77,3 +77,80 @@ raise SystemExit(status)
         assert not result.stdout
         assert json.loads(result.stderr)["reason"] == "dnse_authorization_missing"
     assert all(value not in result.stdout + result.stderr for value in (key, secret, signature))
+
+
+def test_dnse_modules_cold_start_refuses_without_infrastructure():
+    """Importing the modules and calling the gate must not load infrastructure.
+
+    A fresh interpreter installs an import guard *before* any ``vnibb`` import.
+    It blocks settings/credentials, the engine/database, the cache and HTTP
+    clients. The only permitted work is loading the exception hierarchy and
+    raising the typed authorization refusal.
+    """
+    api_root = Path(__file__).resolve().parents[2]
+    probe = r"""
+import asyncio
+import builtins
+import json
+import os
+import sys
+from datetime import date
+
+sys.path.insert(0, %r)
+forbidden = {
+    'httpx', 'aiohttp', 'sqlalchemy', 'pydantic_settings',
+    'vnibb.core.config', 'vnibb.core.database', 'vnibb.core.cache',
+}
+real_import = builtins.__import__
+
+
+def guarded(name, *args, **kwargs):
+    if name in forbidden or name.startswith(tuple(prefix + '.' for prefix in forbidden)):
+        raise AssertionError('infrastructure imported before refusal: ' + name)
+    return real_import(name, *args, **kwargs)
+
+
+builtins.__import__ = guarded
+import vnibb.providers.dnse_daily as daily
+import vnibb.services.dnse_sync as sync
+assert not [name for name in sys.modules if name in forbidden]
+
+refusals = []
+for call in (
+    lambda: daily.dnse_get('/price/ohlc'),
+    daily.ensure_configured,
+    lambda: sync.sync_daily_prices(['VNM'], date(2000, 1, 3), date(2000, 1, 4)),
+):
+    try:
+        result = call()
+        if asyncio.iscoroutine(result):
+            asyncio.run(result)
+    except daily.DNSEAuthorizationError as exc:
+        refusals.append(exc.reason)
+    else:
+        raise AssertionError('call did not refuse')
+assert refusals == ['dnse_authorization_missing'] * 3
+assert issubclass(daily.DNSEAuthorizationError, daily.DNSEConfigError)
+assert issubclass(daily.ProviderError, __import__('vnibb.core.exceptions', fromlist=['ProviderError']).ProviderError)
+assert not [name for name in sys.modules if name in forbidden]
+print(json.dumps({'refusals': refusals}))
+""" % str(api_root)
+    # Invented values: the guard must not consult any provider credential even
+    # when an operator has supplied one.
+    key, secret = (uuid4().hex for _ in range(2))
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        env={
+            "ENVIRONMENT": "production",
+            "DNSE_ENABLED": "true",
+            "DNSE_API_KEY": key,
+            "DNSE_API_SECRET": secret,
+            "DATABASE_URL": "postgresql+asyncpg://guard:guard@127.0.0.1:1/guard",
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["refusals"] == ["dnse_authorization_missing"] * 3
+    assert key not in result.stdout + result.stderr and secret not in result.stdout + result.stderr
