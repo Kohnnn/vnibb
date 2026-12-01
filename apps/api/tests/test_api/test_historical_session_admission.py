@@ -8,11 +8,31 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 from vnibb.api.v1 import equity
 from vnibb.core.price_units import persisted_price_record
 from vnibb.models.news import CompanyEvent
 from vnibb.models.stock import Stock, StockPrice
 from vnibb.services.mongo_market_data_service import MongoMarketDataService
+
+
+@pytest.fixture
+async def test_db(test_db, test_engine):
+    if test_engine.dialect.name != "postgresql":
+        yield test_db
+        return
+
+    # Keep explicit commits visible to the route without leaking rows into
+    # the next case on the shared, migrated PostgreSQL test schema.
+    async with test_engine.connect() as connection:
+        transaction = await connection.begin()
+        try:
+            async with AsyncSession(
+                bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"
+            ) as session:
+                yield session
+        finally:
+            await transaction.rollback()
 
 
 @pytest.fixture(autouse=True)
