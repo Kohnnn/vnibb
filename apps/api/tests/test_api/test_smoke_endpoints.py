@@ -4741,10 +4741,19 @@ async def test_market_freshness_uses_latest_fully_settled_foreign_date(client, t
         bucket for bucket in response.json()["buckets"] if bucket["label"] == "Foreign trading"
     )
     assert foreign_bucket["last_data_date"] == settled_date.isoformat()
+    # Legacy date field = latest usable row (every row here carries a value);
+    # the unrestricted maximum is the additive field.
     assert foreign_bucket["raw_last_data_date"] == partial_date.isoformat()
+    assert foreign_bucket["latest_raw_data_date"] == partial_date.isoformat()
+    assert foreign_bucket["usable_last_data_date"] == partial_date.isoformat()
     assert foreign_bucket["settled_last_data_date"] == settled_date.isoformat()
     assert foreign_bucket["reason"] == "latest_sync_unsettled"
-    assert foreign_bucket["detail"] == "Current rows await completed sync validation."
+    # A validated date exists, so only the newer raw rows are named, and the
+    # claim is scoped to the bounded receipt evidence that was examined.
+    assert foreign_bucket["detail"] == (
+        "Newer raw rows were not validated by the evidence examined;"
+        " no continuity is implied."
+    )
     assert foreign_bucket["status"] == "fresh"
     assert foreign_bucket["timestamp_basis"] == "trade_date"
     assert foreign_bucket["scope"] == "validated_trade_dates"
@@ -4759,6 +4768,54 @@ async def test_market_freshness_uses_latest_fully_settled_foreign_date(client, t
     assert foreign_source["timestamp_basis"] == "trade_date"
     assert foreign_source["scope"] == "raw_stored_rows"
     assert foreign_source["fetched_at"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipts", ["outside-window", "empty"])
+async def test_market_freshness_foreign_detail_claims_only_examined_evidence(
+    client, test_db, receipts
+):
+    """A bounded receipt search never asserts that validation is globally absent."""
+    raw_only = date(2026, 1, 5)
+    rows = [ForeignTrading(id=1, symbol="VNM", trade_date=raw_only, net_volume=100)]
+    if receipts == "outside-window":
+        # The only receipt that would validate the raw row is the 101st most
+        # recent, one past the 100-receipt search, so it is never examined.
+        rows.append(completed_foreign_sync(raw_only))
+        rows.extend(
+            completed_foreign_sync(date(2026, 1, 6) + timedelta(days=offset))
+            for offset in range(100)
+        )
+    test_db.add_all(rows)
+    await test_db.commit()
+
+    response = await client.get("/api/v1/market/freshness")
+    assert response.status_code == 200
+    foreign_bucket = next(
+        bucket for bucket in response.json()["buckets"] if bucket["label"] == "Foreign trading"
+    )
+    assert foreign_bucket["last_data_date"] is None
+    assert foreign_bucket["raw_last_data_date"] == raw_only.isoformat()
+    assert foreign_bucket["latest_raw_data_date"] == raw_only.isoformat()
+    assert foreign_bucket["reason"] == "latest_sync_unsettled"
+    assert foreign_bucket["detail"] == (
+        "No validated observation date was found in the evidence examined;"
+        " no continuity is implied."
+    )
+    assert foreign_bucket["status"] == "unknown"
+    assert foreign_bucket["age_days"] is None
+    assert foreign_bucket["age_basis"] is None
+
+    settings_response = await client.get("/api/v1/market/data-sources/freshness")
+    assert settings_response.status_code == 200
+    foreign_source = next(
+        source for source in settings_response.json()["sources"]
+        if source["key"] == "foreign_trading"
+    )
+    assert foreign_source["reason"] == "awaiting_settlement_validation"
+    assert foreign_source["validated_last_updated"] is None
+    assert foreign_source["usable_last_updated"] == raw_only.isoformat()
+    assert foreign_source["raw_last_updated"] == raw_only.isoformat()
 
 
 @pytest.mark.asyncio
@@ -4792,6 +4849,11 @@ async def test_market_freshness_bucket_shapes(client, test_db):
         assert "label" in bucket
         assert "status" in bucket
         assert "age_days" in bucket or bucket["age_days"] is None
+        # The additive unit field is always present; a claimed unit requires a
+        # measured age.
+        assert "age_basis" in bucket
+        assert (bucket["age_basis"] is None) == (bucket["age_days"] is None)
+        assert bucket["age_basis"] in {None, "market_sessions", "calendar_days"}
         assert "last_data_date" in bucket or bucket["last_data_date"] is None
         assert "detail" in bucket
         assert "timestamp_basis" in bucket
@@ -4842,6 +4904,8 @@ async def test_market_freshness_news_never_substitutes_recent_crawl_for_publicat
     )
     for item in (bucket, source):
         assert item["age_days"] == publication_age
+        # Whole Vietnam days, not sessions: a publication date is wall-clock.
+        assert item["age_basis"] == (None if publication_age is None else "calendar_days")
         assert item["status"] == ("unknown" if publication_age is None else "critical")
         assert item["timestamp_basis"] == "published_date"
         assert item["scope"] == "published_articles"
@@ -4869,6 +4933,7 @@ async def test_data_sources_freshness_exposes_timestamp_basis_and_scope(client):
         assert (item["timestamp_basis"], item["scope"]) == expected[item["key"]]
         assert item["last_updated"] is None
         assert item["age_days"] is None
+        assert item["age_basis"] is None
         assert item["status"] == "unknown"
         assert item["fetched_at"] is None
 
@@ -5466,6 +5531,8 @@ async def test_market_freshness_age_days_reflects_data_age(client, test_db):
     assert prices_bucket["fetched_at"] is None
     assert prices_bucket["age_days"] is not None
     assert prices_bucket["age_days"] >= 0
+    # A dated observation always publishes the unit its number was counted in.
+    assert prices_bucket["age_basis"] in {"market_sessions", "calendar_days"}
 
 
 @pytest.mark.asyncio

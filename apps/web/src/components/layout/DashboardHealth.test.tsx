@@ -75,7 +75,7 @@ describe('DashboardHealth', () => {
     expect(details).not.toBeInTheDocument();
   });
 
-  it('distinguishes current unvalidated rows from stale raw data', () => {
+  it('separates usable and validated maxima without claiming continuity on the legacy wire', () => {
     setFreshness([{
       label: 'Foreign trading',
       status: 'critical',
@@ -88,7 +88,7 @@ describe('DashboardHealth', () => {
     render(<DashboardHealth backendSync={LOCAL_SYNC} />);
 
     openDetails();
-    expect(screen.getByText('current through 2026-08-03; validated through 2026-07-02')).toBeInTheDocument();
+    expect(screen.getByText('latest usable 2026-08-03 · latest raw unknown · latest validated 2026-07-02')).toBeInTheDocument();
   });
 
   it('names observation scope and never displays crawl time as the news source date', () => {
@@ -113,7 +113,8 @@ describe('DashboardHealth', () => {
 
     await screen.findByRole('button', { name: 'Workspace health: Backend degraded' });
     const { details } = openDetails();
-    expect(within(details).getByText('API readiness:')).toBeInTheDocument();
+    expect(within(details).getByText('API reachability:')).toBeInTheDocument();
+    expect(within(details).getByText('Only checks HTTP responses from the health and VNM ratios endpoints. It does not verify data availability or freshness.')).toBeInTheDocument();
     expect(within(details).getByText('as of 2026-07-13 · 2 days old')).toBeInTheDocument();
     fireEvent.click(within(details).getByRole('button', { name: 'Dismiss freshness warning for this session' }));
     expect(screen.getByRole('button', { name: 'Workspace health: Backend degraded' })).toHaveFocus();
@@ -173,7 +174,7 @@ describe('DashboardHealth', () => {
     }]);
     rerender(<DashboardHealth backendSync={LOCAL_SYNC} />);
     openDetails();
-    expect(screen.getByText('current through 2026-08-03; validated through unknown')).toBeInTheDocument();
+    expect(screen.getByText('latest usable 2026-08-03 · latest raw unknown · latest validated unknown')).toBeInTheDocument();
   });
 
   it('updates the status slot from checking to fresh to unknown without claiming unknown data is fresh', () => {

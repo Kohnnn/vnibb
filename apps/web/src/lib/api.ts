@@ -2,10 +2,11 @@
 
 import { env } from './env';
 import { isSupabaseConfigured, supabase } from './supabase';
+import { attachDataSourcesFreshnessRequest, beginDataSourcesFreshnessRequest } from './dataSourcesReceipt';
 import type { AISettings } from './aiSettings';
 import type { MatrixHandoff, MatrixSelection } from '@/types/matrix';
-import type { MarketCapProvenance } from '@/lib/marketCap';
 import type { IntradayEnvelope, IntradayMeta } from '@/types/intraday';
+import type { MarketCapProvenance } from '@/lib/marketCap';
 
 const LOCALHOST_OR_LOOPBACK_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i
 const SSLIP_HOST_RE = /^[0-9]+(?:[.-][0-9]+){3}\.sslip\.io$/i
@@ -798,17 +799,45 @@ export async function getFlowCoverage(
     });
 }
 
+export type FreshnessStatus = 'fresh' | 'stale' | 'critical' | 'unknown';
+
+/**
+ * Additive unit of a published `age_days`. `market_sessions` counts completed
+ * sessions; `calendar_days` counts plain Vietnam calendar days. A null or
+ * absent basis means the age was not measured — never a third unit.
+ */
+export type AgeBasis = 'market_sessions' | 'calendar_days' | null;
+
 export interface FreshnessBucket {
     label: string;
     last_data_date: string | null;
+    /**
+     * Legacy usable maximum: the latest row carrying a usable value. Every
+     * older bundle read it with this meaning, so it is never repurposed.
+     */
     raw_last_data_date?: string | null;
+    /** Additive unrestricted maximum; a raw-only newer row rides only here. */
+    latest_raw_data_date?: string | null;
+    raw_ahead_of_validation?: boolean | null;
+    usable_last_data_date?: string | null;
     settled_last_data_date?: string | null;
     timestamp_basis?: string;
     scope?: string;
     fetched_at?: string | null;
     age_days: number | null;
-    status: 'fresh' | 'stale' | 'critical' | 'unknown';
-    reason?: 'latest_sync_unsettled' | null;
+    age_basis?: AgeBasis;
+    status: FreshnessStatus;
+    /** Additive timing of a scheduled event date, never a health status. */
+    event_timing?: 'upcoming' | 'current' | 'past' | 'unknown' | null;
+    reason?:
+        | 'latest_sync_unsettled'
+        | 'awaiting_settlement_validation'
+        | 'future_observation'
+        | 'future_event_date'
+        | 'current_event_date'
+        | 'event_date_only'
+        | 'observation_unavailable'
+        | null;
     detail: string | null;
 }
 
@@ -824,7 +853,8 @@ export async function getMarketFreshness(): Promise<FreshnessResponse> {
 
 // Phase 2 — public per-source freshness for the Settings → Data Sources tab.
 // Mirrors the curated source list defined in
-// `apps/api/vnibb/api/v1/market.py` (search "_PUBLIC_SOURCES").
+// `apps/api/vnibb/api/v1/market.py` (search "_PUBLIC_SOURCES"). Additive
+// fields are optional so a legacy response stays renderable.
 export interface DataSourceEntry {
     key: string;
     label: string;
@@ -832,20 +862,52 @@ export interface DataSourceEntry {
     last_updated: string | null;
     timestamp_basis?: string;
     scope?: string;
+    value_basis?: 'ict_date' | 'ict_wall_clock' | 'utc_instant';
     fetched_at?: string | null;
     age_days: number | null;
-    status: 'fresh' | 'stale' | 'critical' | 'unknown';
+    age_basis?: AgeBasis;
+    /** Always the legacy vocabulary; event timing is a separate field. */
+    status: FreshnessStatus;
+    /** Legacy informational cadence text. Never a predicted execution. */
     next_sync: string | null;
+    next_sync_label?: string | null;
+    stale_after_days?: number | null;
+    critical_after_days?: number | null;
+    raw_last_updated?: string | null;
+    usable_last_updated?: string | null;
+    validated_last_updated?: string | null;
+    crawler_last_seen?: string | null;
+    publication_scope?: string | null;
+    schedule_status?: string | null;
+    worker_heartbeat_at?: string | null;
+    schedule_expires_at?: string | null;
+    stopped_at?: string | null;
+    scheduled_next_run_at?: string | null;
+    scheduled_last_run_at?: string | null;
+    last_job_outcome_at?: string | null;
+    last_job_outcome?: string | null;
+    job_group?: string | null;
+    source_eligibility?: 'active' | 'pending' | 'unknown' | null;
+    /** Absent or `unknown` means the payload did not classify the date. */
+    event_timing?: 'upcoming' | 'current' | 'past' | 'unknown' | null;
+    /** Corporate actions only: storage write instant (UTC) or null. */
+    event_storage_last_written_at?: string | null;
+    reason?: string | null;
 }
 
 export interface DataSourcesFreshnessResponse {
     timestamp: string;
+    /** Monotonic server elapsed time through the evidence timestamp. */
+    evidence_read_ms?: number;
     overall: 'fresh' | 'stale' | 'critical';
     sources: DataSourceEntry[];
 }
 
 export async function getDataSourcesFreshness(): Promise<DataSourcesFreshnessResponse> {
-    return fetchAPI<DataSourcesFreshnessResponse>(`/market/data-sources/freshness`);
+    const startedAt = beginDataSourcesFreshnessRequest();
+    const data = await fetchAPI<DataSourcesFreshnessResponse>(`/market/data-sources/freshness`, { cache: 'no-store' });
+    attachDataSourcesFreshnessRequest(data, startedAt);
+    return data;
 }
 
 export async function getCorrelationMatrix(
