@@ -8,7 +8,6 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
-
 from vnibb.core import database
 from vnibb.core.config import settings as app_settings
 from vnibb.core.database import Base
@@ -44,8 +43,11 @@ SECRET = _sentinel("DNSE", "SECRET", "SENTINEL", "91c2")
 @pytest.fixture
 async def service_engine():
     # The service opens its own sessions, so it gets its own in-memory database.
-    engine = create_async_engine(database.settings.database_url, poolclass=StaticPool,
-                                 connect_args={"check_same_thread": False})
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield engine
