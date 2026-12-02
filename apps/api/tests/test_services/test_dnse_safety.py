@@ -88,7 +88,7 @@ def test_dnse_modules_cold_start_refuses_without_infrastructure():
     raising the typed authorization refusal.
     """
     api_root = Path(__file__).resolve().parents[2]
-    probe = r"""
+    probe = rf"""
 import asyncio
 import builtins
 import json
@@ -96,11 +96,11 @@ import os
 import sys
 from datetime import date
 
-sys.path.insert(0, %r)
-forbidden = {
+sys.path.insert(0, {str(api_root)!r})
+forbidden = {{
     'httpx', 'aiohttp', 'sqlalchemy', 'pydantic_settings',
     'vnibb.core.config', 'vnibb.core.database', 'vnibb.core.cache',
-}
+}}
 real_import = builtins.__import__
 
 
@@ -133,8 +133,8 @@ assert refusals == ['dnse_authorization_missing'] * 3
 assert issubclass(daily.DNSEAuthorizationError, daily.DNSEConfigError)
 assert issubclass(daily.ProviderError, __import__('vnibb.core.exceptions', fromlist=['ProviderError']).ProviderError)
 assert not [name for name in sys.modules if name in forbidden]
-print(json.dumps({'refusals': refusals}))
-""" % str(api_root)
+print(json.dumps({{'refusals': refusals}}))
+"""
     # Invented values: the guard must not consult any provider credential even
     # when an operator has supplied one.
     key, secret = (uuid4().hex for _ in range(2))

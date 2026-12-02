@@ -6,7 +6,6 @@ from datetime import date
 
 import httpx
 import pytest
-
 from vnibb.core.config import settings as app_settings
 from vnibb.core.exceptions import ProviderError
 from vnibb.providers import dnse_daily as dnse
