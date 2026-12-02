@@ -49,7 +49,9 @@ function MatrixWorkspace({ id, symbol, onDataChange, owner }: WidgetProps & { ow
   const [selectedYear, setSelectedYear] = useState('');
   const [periodType, setPeriodType] = useState<'year' | 'quarter'>('year');
   const [selectedQuarter, setSelectedQuarter] = useState('');
-  const [snapshot, setSnapshot] = useState<MatrixSnapshot | null>(null);
+  // An evidence response belongs to the open that loaded its snapshot, even if the ID is reused.
+  const [openedSnapshot, setOpenedSnapshot] = useState<{ data: MatrixSnapshot; ticket: number } | null>(null);
+  const snapshot = openedSnapshot?.data ?? null;
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [inspected, setInspected] = useState<{ dimension: MatrixDimension; resultId?: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -66,7 +68,6 @@ function MatrixWorkspace({ id, symbol, onDataChange, owner }: WidgetProps & { ow
   const quarantineAlert = useRef<HTMLParagraphElement>(null);
   const grid = useRef<HTMLDivElement>(null);
   const viewRef = useRef(view);
-  viewRef.current = view;
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; generation.current += 1; };
@@ -88,7 +89,7 @@ function MatrixWorkspace({ id, symbol, onDataChange, owner }: WidgetProps & { ow
     if (location) updateWidget(location.dashboardId, location.tabId, id, { config: { ...location.widget.config, matrixView: next } });
   }, [location, updateWidget, id]);
   const clearSnapshot = useCallback(() => {
-    setSnapshot(null); setSelected(new Set()); setInspected(null); setFallback(''); setRevokeConfirm(false);
+    setOpenedSnapshot(null); setSelected(new Set()); setInspected(null); setFallback(''); setRevokeConfirm(false);
   }, []);
   useEffect(() => {
     const revoked = (event: Event) => {
@@ -96,7 +97,7 @@ function MatrixWorkspace({ id, symbol, onDataChange, owner }: WidgetProps & { ow
       if (!ref) return;
       if (snapshot?.snapshot_id === ref) {
         generation.current += 1;
-        setSnapshot(null); setSelected(new Set()); setInspected(null); setFallback(''); setRevokeConfirm(false);
+        clearSnapshot();
         setNotice('Snapshot revoked. In-memory results and evidence have been removed.');
       }
       if (viewRef.current.snapshotRefs.includes(ref)) {
@@ -108,7 +109,7 @@ function MatrixWorkspace({ id, symbol, onDataChange, owner }: WidgetProps & { ow
     };
     window.addEventListener('vnibb:matrix-revoked', revoked);
     return () => window.removeEventListener('vnibb:matrix-revoked', revoked);
-  }, [snapshot?.snapshot_id, quarantine, saveView]);
+  }, [snapshot?.snapshot_id, quarantine, saveView, clearSnapshot]);
   const handleQuarantine = useCallback((reason: unknown): boolean => {
     const blocked = matrixQuarantine(reason);
     if (!blocked) return false;
@@ -118,7 +119,7 @@ function MatrixWorkspace({ id, symbol, onDataChange, owner }: WidgetProps & { ow
     setError('');
     return true;
   }, [clearSnapshot]);
-  const evidenceTicket = generation.current;
+  const evidenceTicket = openedSnapshot?.ticket;
   const evidenceSnapshotId = snapshot?.snapshot_id;
   const handleEvidenceQuarantine = useCallback((reason: unknown): boolean => {
     const blocked = matrixQuarantine(reason);
@@ -147,7 +148,7 @@ function MatrixWorkspace({ id, symbol, onDataChange, owner }: WidgetProps & { ow
       const next = await load();
       if (!mounted.current || ticket !== generation.current) return;
       setQuarantine(null);
-      setSnapshot(next);
+      setOpenedSnapshot({ data: next, ticket });
       if (!next.synthetic) {
         saveView({ snapshotRefs: [next.snapshot_id, ...viewRef.current.snapshotRefs.filter((ref) => ref !== next.snapshot_id)].slice(0, 20) });
         setSavedRef(next.snapshot_id);
@@ -246,10 +247,10 @@ function MatrixWorkspace({ id, symbol, onDataChange, owner }: WidgetProps & { ow
     catch { if (mounted.current) { setFallback(output); setNotice('Clipboard unavailable. Select and copy the text below.'); } }
   });
   const review = (cell: MatrixCell) => run(async () => {
-    if (!snapshot) return;
-    const current = generation.current;
-    const updated = await matrixApi.review({ snapshot_id: snapshot.snapshot_id, result_ids: [cell.result_id] }, cell.review_state === 'reviewed' ? 'unreviewed' : 'reviewed');
-    if (mounted.current && current === generation.current) setSnapshot(updated);
+    if (!openedSnapshot) return;
+    const { data, ticket } = openedSnapshot;
+    const updated = await matrixApi.review({ snapshot_id: data.snapshot_id, result_ids: [cell.result_id] }, cell.review_state === 'reviewed' ? 'unreviewed' : 'reviewed');
+    if (mounted.current && ticket === generation.current) setOpenedSnapshot({ data: updated, ticket });
   });
   const revoke = (ref: string) => run(async () => {
     await matrixApi.revoke(ref);

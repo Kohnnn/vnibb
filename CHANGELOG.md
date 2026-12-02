@@ -12,6 +12,8 @@ build, Jest) plus backend `ruff` and `pytest`. Individual verification logs
 live in `docs/`.
 
 ## [Unreleased]
+- Keep dropdown focus, Matrix snapshot evidence handling, and Screener search persistence compatible with the updated React hooks checks (#241).
+- Separate configured cadence, observed job triggers and worker leases in Pipeline Health. Show corporate-action storage writes separately from event dates and distinguish raw, usable and validated foreign-flow dates without claiming continuity (#305).
 - Keep Foreign Trading and Ownership Summary within the selected session window, disclose missing and null-volume dates separately, and withhold totals when coverage or the exchange calendar is unverified (#249).
 - Record failed relative-strength calculations as scheduler failures instead of reporting success when calculation data is unavailable (#172).
 - Distinguish intraday feed failures, successful empty reads, and verified zero-trade sessions. Preserve retained observations and disclose their age independently of market session status. Keep priced order-book levels on legacy reference-only refreshes, and include the retained fallback in depth-profile exports after a failed refresh (#284).
@@ -22,6 +24,7 @@ live in `docs/`.
 - Add a Company Research workspace and market-wide news to Market Scan. Report breadth over classified observations, align screener columns on narrow screens and preserve heatmap session dates (#272).
 - Distinguish issuer, peer, sector and market-wide news and exclude market-wide fallback articles from issuer momentum (#250).
 - Serialize OCI backup runs, restrict retained pairs to private dated sets and allow the offline price-audit CLI to show help before loading timezone data (#171, #274).
+- Check raw and unit lineage for every retained latest Mongo EOD observation in the readiness census, even when PostgreSQL has no row for the same date. Keep cross-store close comparisons limited to same-date pairs (#274).
 - Keep provider and IQ exception details in operator diagnostics rather than public financial-ratio, financial-statement and foreign-trading errors; retain available rows, lineage and failure distinctions (#111, #191, #249).
 - Preserve foreign-flow source dates, stale status and fallback warnings in Ownership Summary without treating retrieval time as source freshness (#249).
 - Carry article-sentiment provenance through news routes and widgets: distinguish locally computed heuristics, explicit provider classifications and unrecorded origins; preserve missing or null flow sentiment as null, never fabricated Neutral or implied stock-price impact (#250).

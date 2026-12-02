@@ -1,50 +1,38 @@
 #!/usr/bin/env python
-"""Import DNSE daily bars for named symbols (bounded, additive).
+"""DNSE daily-bar import is contained until source-use authorization is recorded.
 
 Usage:
-  python scripts/import_dnse_daily.py --symbols VNM,FPT --start 2026-10-01 --end 2026-11-10
+  python scripts/import_dnse_daily.py --help
 
-Requires DNSE_ENABLED=true plus DNSE_API_KEY/DNSE_API_SECRET. Nothing runs on
-startup, no scheduler hook is enabled, and existing price rows are never
-overwritten: this is the operator-scoped entrypoint, not an acquisition service.
-DNSE's data-use rights are recorded as unknown (#232); the operator decides.
+There is intentionally no import path that acquires data. This entrypoint exits
+before importing ``vnibb``, database or HTTP modules, and it ignores arguments
+that would otherwise start acquisition (``--symbols``, ``--start``, ``--end``).
+``DNSE_ENABLED=true`` is not an override: #232 records DNSE's data-use rights as
+unknown and #168 still requires recorded storage/public-serving permission.
 """
 
-import argparse
-import asyncio
 import json
-import os
 import sys
-from datetime import date
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from vnibb.providers.dnse import DNSEConfigError
-from vnibb.services.dnse_sync import sync_daily_prices
 
 
-def _day(value: str) -> date:
-    return date.fromisoformat(value)
+def _refuse() -> int:
+    print(json.dumps({
+        "status": "refused",
+        "reason": "dnse_authorization_missing",
+        "error": "DNSE source-use authorization is not recorded; acquisition is unavailable",
+    }), file=sys.stderr)
+    return 2
 
 
-async def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--symbols", required=True, help="Comma-separated tickers")
-    parser.add_argument("--start", required=True, type=_day)
-    parser.add_argument("--end", required=True, type=_day)
-    args = parser.parse_args()
-    if args.start > args.end:
-        parser.error("--start must not be after --end")
-    try:
-        receipt = await sync_daily_prices(
-            [symbol for symbol in args.symbols.split(",") if symbol.strip()], args.start, args.end
+def main() -> int:
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print(
+            "DNSE acquisition is unavailable. No import is performed.\n"
+            "Arguments such as --symbols, --start and --end cannot enable acquisition."
         )
-    except DNSEConfigError as exc:
-        print(json.dumps({"status": "refused", "error": str(exc)}, indent=2), file=sys.stderr)
-        return 2
-    print(json.dumps(receipt, indent=2, ensure_ascii=False))
-    return 0 if receipt["status"] == "completed" else 1
+        return 0
+    return _refuse()
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    raise SystemExit(main())

@@ -4,6 +4,7 @@
 
 import { useQuery } from '@tanstack/react-query';
 import * as api from '../api';
+import { shareDataSourcesFreshness } from '../dataSourcesReceipt';
 import { getAdaptiveRefetchInterval, POLLING_PRESETS } from '../pollingPolicy';
 
 // ============ Query Keys ============
@@ -391,6 +392,7 @@ export function useDataSourcesFreshness(options?: { enabled?: boolean }) {
     return useQuery({
         queryKey: marketQueryKeys.dataSourcesFreshness(),
         queryFn: () => api.getDataSourcesFreshness(),
+        structuralSharing: shareDataSourcesFreshness,
         enabled: options?.enabled !== false,
         staleTime: 5 * 60 * 1000,
         refetchInterval: 10 * 60 * 1000,

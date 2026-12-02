@@ -10,6 +10,7 @@ Provides endpoints for:
 import asyncio
 import logging
 import re
+import time
 import unicodedata
 from functools import wraps
 from datetime import UTC, date, datetime, time as market_time, timedelta
@@ -4359,38 +4360,149 @@ async def get_flow_coverage(
         data=entries,
     )
 
-
 # ---------------------------------------------------------------------------
-# Public data freshness endpoint
+# Public data freshness endpoints (issue #305)
 # ---------------------------------------------------------------------------
 #
-# Lightweight summary suitable for an unauthenticated dashboard banner. It
-# does NOT expose admin internals — only enough to answer "is what I'm
-# looking at fresh?". Three buckets are tracked because they drive the
-# widgets users notice first when they go stale: prices (charts,
-# correlation, beta), foreign trading (foreign-flow widget, transaction
-# flow), and news (Market News, Live Stream).
+# Both routes are read-only views over existing rows. They never start a job,
+# call a provider, or infer a source update from a parent job trigger. Legacy
+# fields keep their original names and value vocabulary; every correction is
+# an additive field so an older frontend keeps rendering.
 #
-# Cached for 5 min server-side; the FE polls once per dashboard load.
+# A source observation is not a completion receipt: a newer row may be
+# unsettled, a receipt may cover only a gap day, and one recent write says
+# nothing about universe coverage. The routes label exactly which evidence
+# they found and leave the rest unknown.
 
-class FreshnessBucket(BaseModel):
-    label: str
-    timestamp_basis: str
-    scope: str
-    fetched_at: Optional[datetime] = None
-    last_data_date: Optional[date] = None
-    raw_last_data_date: Optional[date] = None
-    settled_last_data_date: Optional[date] = None
-    age_days: Optional[float] = None
-    status: str  # "fresh" | "stale" | "critical" | "unknown"
-    reason: Optional[str] = None
-    detail: Optional[str] = None
+# Each source carries its own clock and its own producer eligibility. The
+# latter is a curated local description of the active producer, mirrored from
+# the SDK-free producer worktree; it must not import provider code or assume
+# that a scheduled parent job refreshes a retired child source.
+VALUE_ICT_DATE = "ict_date"
+VALUE_ICT_CLOCK = "ict_wall_clock"
+VALUE_UTC = "utc_instant"
+
+_UNIT_UTC = timedelta(hours=7)
+# Explicit small clock skew allowance for writer/API races. It is never a
+# promise that a future observation is credible.
+FUTURE_TOLERANCE = timedelta(minutes=2)
+
+# Every published age names the unit it was actually measured in: completed
+# market sessions only when the published calendar certifies both ends of the
+# interval, otherwise the plain Vietnam calendar-day fallback.
+AGE_BASIS_MARKET_SESSIONS = "market_sessions"
+AGE_BASIS_CALENDAR_DAYS = "calendar_days"
+AgeBasis = Literal["market_sessions", "calendar_days"]
 
 
-class FreshnessResponse(BaseModel):
-    timestamp: datetime
-    overall: str  # "fresh" | "stale" | "critical"
-    buckets: List[FreshnessBucket]
+def _utcnow_naive() -> datetime:
+    """Naive UTC clock matching the storage convention of existing rows."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _monotonic() -> float:
+    """Monotonic seconds; the seam a test uses to simulate server read time."""
+    return time.monotonic()
+
+
+def _utc_naive(value: datetime) -> datetime:
+    return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
+
+
+def _market_clock(now: datetime) -> datetime:
+    """Vietnam wall clock derived from the same naive UTC clock."""
+    return now + _UNIT_UTC
+
+
+def _market_today(now: datetime) -> date:
+    return _market_clock(now).date()
+
+
+def _session_day(value: datetime | date | None, basis: str) -> date | None:
+    """Resolve a stored observation to its Vietnam session date."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        utc_value = _utc_naive(value)
+        return (utc_value + _UNIT_UTC).date() if basis == VALUE_UTC else value.date()
+    return value
+
+
+def _public_age_days(
+    value: datetime | date | None, now: datetime, basis: str
+) -> tuple[float | None, AgeBasis | None, str | None]:
+    """Age in whole Vietnam days for the value's own recorded basis;
+    a future observation is never fresh.
+
+    Date-only values stay session dates. Wall-clock publications are compared
+    to the Vietnam clock; UTC storage instants are compared in UTC and then
+    resolved to a session date. Tolerated skew is clamped to zero so a future
+    value cannot become "today". A value too far ahead is invalid/unknown.
+    Every measured age is a Vietnam calendar-day count, and says so; an
+    unmeasured one carries no basis at all.
+    """
+    if value is None:
+        return None, None, None
+    if isinstance(value, datetime):
+        if basis == VALUE_ICT_CLOCK:
+            # A publication is Vietnam wall-clock text, not an instant, so it is
+            # compared to the Vietnam clock in full: a same-day publication that
+            # is still ahead of now by more than the tolerated skew is future-
+            # dated, never "today". Whole days are then counted from that same
+            # wall-clock date, so no second shift is applied.
+            published = value.replace(tzinfo=None)
+            if published - _market_clock(now) > FUTURE_TOLERANCE:
+                return None, None, "future_observation"
+            observed = published.date()
+        else:
+            instant = _utc_naive(value)
+            if instant - now > FUTURE_TOLERANCE:
+                return None, None, "future_observation"
+            observed = (instant + _UNIT_UTC).date()
+    else:
+        observed = value
+        if observed > _market_today(now):
+            return None, None, "future_observation"
+    if observed is None:
+        return None, None, None
+    return (
+        float(max(0, (_market_today(now) - observed).days)),
+        AGE_BASIS_CALENDAR_DAYS,
+        None,
+    )
+
+
+def _session_age_days(
+    observed: date | None, now: datetime
+) -> tuple[float | None, AgeBasis | None]:
+    """Age in completed market sessions, not in wall-clock calendar days.
+
+    A Friday close stays current through the weekend. The published calendar
+    is used only to skip known weekends/holidays; an uncertified year, or an
+    interval crossing a venue closure absent from the shared calendar
+    contract, stays conservative and falls back to calendar days. The returned
+    basis is the unit actually used, so a fallback is never reported as
+    sessions.
+    """
+    if observed is None:
+        return None, None
+    target = expected_market_session(now=now + _UNIT_UTC)
+    if observed > _market_today(now):
+        return None, None
+    from vnibb.core.market_calendar import OFFICIAL_MARKET_HOLIDAYS, foreign_flow_calendar_verified
+
+    if observed <= target and foreign_flow_calendar_verified(observed, target):
+        holidays = set(OFFICIAL_MARKET_HOLIDAYS) | {
+            date.fromisoformat(day) for day in settings.market_holiday_dates
+        }
+        sessions = 0
+        cursor = observed
+        while cursor < target:
+            cursor += timedelta(days=1)
+            if cursor.weekday() < 5 and cursor not in holidays:
+                sessions += 1
+        return float(sessions), AGE_BASIS_MARKET_SESSIONS
+    return float(max(0, (target - observed).days)), AGE_BASIS_CALENDAR_DAYS
 
 
 def _classify_age(days: Optional[float], stale_threshold: float, critical_threshold: float) -> str:
@@ -4403,9 +4515,44 @@ def _classify_age(days: Optional[float], stale_threshold: float, critical_thresh
     return "fresh"
 
 
+def _format_utc_instant(value: datetime | None) -> str | None:
+    """Serialize a naive UTC storage instant with an explicit UTC marker."""
+    return _utc_naive(value).replace(tzinfo=UTC).isoformat().replace("+00:00", "Z") if value else None
+
+
+def _iso_value(value: datetime | date | None) -> str | None:
+    """Serialize date-only observations as dates and instants as UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _format_utc_instant(value)
+    return value.isoformat()
+
+
+def _legacy_last_updated(value: datetime | date | None) -> datetime | None:
+    """Preserve the legacy payload shape: a date becomes midnight datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _utc_naive(value)
+    return datetime(value.year, value.month, value.day)
+
+
+def _classify_status(
+    age_days: float | None, thresholds: tuple[float, float], reason: str | None
+) -> str:
+    # A reason qualifies evidence; it does not erase the measured age. An
+    # older validated receipt stays stale/critical even if a newer raw row
+    # has not settled. Missing/future observations stay unknown.
+    if reason in {"future_observation", "observation_unavailable"}:
+        return "unknown"
+    return _classify_age(age_days, stale_threshold=thresholds[0], critical_threshold=thresholds[1])
+
+
 async def _load_market_news_freshness(
     db: AsyncSession,
 ) -> tuple[Optional[datetime], Optional[datetime]]:
+    """Two independent dataset maxima: publication wall clock and crawl UTC."""
     from vnibb.models.market_news import MarketNews
 
     result = await db.execute(
@@ -4415,128 +4562,368 @@ async def _load_market_news_freshness(
     return published_at, fetched_at
 
 
+async def _load_foreign_public_observations(
+    db: AsyncSession, completed_dates: list[date]
+) -> dict[str, date | None]:
+    """Raw / usable / validated maxima from one shared, typed query.
+
+    Raw is unrestricted by net field values; usable requires a non-null net
+    volume or net value; validated additionally requires a completed, error-
+    free settlement receipt for that exact trade date. A gap in receipts never
+    manufactures continuity or a "through" claim.
+    """
+    usable = ForeignTrading.net_volume.is_not(None) | ForeignTrading.net_value.is_not(None)
+    # trade_date is declared Date on every supported backend; casting a Date
+    # causes SQLite's CAST result processor to receive a date object and fail.
+    raw_date_col = ForeignTrading.trade_date
+    raw = (await db.execute(select(func.max(raw_date_col)))).scalar_one_or_none()
+    usable_date = (
+        await db.execute(select(func.max(raw_date_col)).where(usable))
+    ).scalar_one_or_none()
+    validated = None
+    if completed_dates:
+        validated = (
+            await db.execute(
+                select(func.max(raw_date_col)).where(
+                    usable, ForeignTrading.trade_date.in_(completed_dates)
+                )
+            )
+        ).scalar_one_or_none()
+    return {"raw": raw, "usable": usable_date, "validated": validated}
+
+
+# Public eligibility is local metadata describing the producers registered in
+# this checkout's scheduler: every curated source still has a live producer on
+# this baseline, so none is retired. `group` names the job whose *outcome* may
+# be observed; it never promises that this source will be refreshed by it.
+_SOURCE_PRODUCERS: dict[str, dict[str, Any]] = {
+    "daily_prices": {"active": True, "group": "daily_sync"},
+    "foreign_trading": {"active": True, "group": "daily_trading_sync"},
+    "market_news": {"active": True, "group": "hourly_news"},
+    "company_news": {"active": True, "group": "supplemental_company_sync"},
+    "financial_ratios": {"active": True, "group": "financial_ratios_sync"},
+    "rs_rating": {"active": True, "group": "rs_rating_sync"},
+    "screener_snapshot": {"active": True, "group": "daily_sync"},
+    "company_events": {"active": True, "group": "daily_sync"},
+    "shareholders": {"active": True, "group": "supplemental_company_sync"},
+}
+
+# Worker heartbeat freshness matches the existing status logic (90 seconds).
+SCHEDULER_HEARTBEAT_STALE_SECONDS = 90
+
+
+async def _load_scheduler_rows(db: AsyncSession) -> dict[str, Any]:
+    """Raw worker and job-group rows; no clock-dependent judgement here.
+
+    Reading and judging are split so both routes can judge the evidence at the
+    instant the response actually ships, after every query has returned,
+    instead of at the instant the first query started.
+    """
+    from vnibb.models.scheduler_state import SchedulerJobState, SchedulerWorkerState
+
+    fail = {"heartbeat_at": None, "running": None, "rows": {}}
+    try:
+        heartbeat = await db.get(SchedulerWorkerState, 1)
+        job_rows = (await db.execute(
+            select(SchedulerJobState.id, SchedulerJobState.next_run,
+                   SchedulerJobState.last_at, SchedulerJobState.last_outcome)
+        )).all()
+    except Exception as error:
+        logger.warning("public scheduler evidence unavailable: %s", type(error).__name__)
+        try:
+            await db.rollback()
+        except Exception:  # pragma: no cover - dead session
+            pass
+        return fail
+
+    if heartbeat is None:
+        return fail
+    return {
+        "heartbeat_at": _utc_naive(heartbeat.heartbeat_at),
+        "running": bool(heartbeat.running),
+        "rows": {str(row[0]): row for row in job_rows},
+    }
+
+
+def _schedule_evidence(raw: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Public-safe worker and job-group evidence judged at this clock."""
+    fail = {"status": "unknown", "heartbeat_at": None, "heartbeat_age_seconds": None,
+            "stopped_at": None, "rows": {}}
+    heartbeat_at = raw.get("heartbeat_at")
+    if heartbeat_at is None:
+        return fail
+    heartbeat_age = (now - heartbeat_at).total_seconds()
+    if not raw.get("running"):
+        # A recorded stop attests the present only while its own instant sits
+        # inside the heartbeat window. An older instant is dated history under
+        # an unknown status. Any future-dated instant — including one inside
+        # the tolerated running skew — is not evidence that a stop already
+        # happened, so it is withheld rather than promoted into a stop.
+        if heartbeat_age < 0:
+            return {**fail, "status": "unknown",
+                    "heartbeat_at": _format_utc_instant(heartbeat_at),
+                    "heartbeat_age_seconds": heartbeat_age}
+        current = heartbeat_age <= SCHEDULER_HEARTBEAT_STALE_SECONDS
+        return {**fail, "status": "stopped" if current else "unknown",
+                "heartbeat_at": _format_utc_instant(heartbeat_at),
+                "heartbeat_age_seconds": heartbeat_age,
+                "stopped_at": _format_utc_instant(heartbeat_at)}
+    if heartbeat_age > SCHEDULER_HEARTBEAT_STALE_SECONDS or heartbeat_age < -60:
+        return {**fail, "status": "stale", "heartbeat_at": _format_utc_instant(heartbeat_at),
+                "heartbeat_age_seconds": heartbeat_age}
+    return {
+        "status": "running", "heartbeat_at": _format_utc_instant(heartbeat_at),
+        "heartbeat_age_seconds": heartbeat_age,
+        "rows": raw.get("rows") or {},
+    }
+
+
+def _source_schedule_evidence(
+    schedule: dict[str, Any], key: str, now: datetime
+) -> dict[str, Any]:
+    """Group schedule/outcome evidence; only an eligible group gets a run.
+
+    A future `next_run` from the group row is a job-group trigger, not a
+    source-level refresh promise. The trigger and the worker lease expire on
+    their own clocks: `schedule_expires_at` is the heartbeat lease alone, while
+    `scheduled_next_run_at` stands or lapses by its own instant. Suppressed
+    entirely for a pending/unknown source. `last_at` is a job-group outcome (it
+    can be skipped/failed/partial); it is never called a successful sync.
+    """
+    producer = _SOURCE_PRODUCERS.get(key, {})
+    eligible = producer.get("active") is True
+    status = schedule.get("status", "unknown")
+    job_id = producer.get("group")
+    evidence = {
+        "schedule_status": status,
+        "worker_heartbeat_at": schedule.get("heartbeat_at"),
+        "scheduled_next_run_at": None,
+        "scheduled_last_run_at": None,
+        "last_job_outcome_at": None,
+        "last_job_outcome": None,
+        "job_group": job_id,
+        "schedule_expires_at": None,
+    }
+    # A recorded stop is worker-level evidence, so every source row reports the
+    # same instant whether its producer is active or pending. Only a stop the
+    # backend still attests becomes a current observation; an expired instant
+    # stays dated history under an unknown status, and a future-dated one is
+    # withheld upstream rather than retained here. No stop branch ever names a
+    # next run.
+    stopped_at = schedule.get("stopped_at")
+    if stopped_at is not None:
+        evidence["stopped_at"] = stopped_at
+        if status == "stopped":
+            evidence["schedule_status"] = "last_observed_stopped"
+    if not eligible:
+        # A retired source must never advertise a refresh, even though its
+        # parent job still fires. Group outcome evidence stays available.
+        row = (schedule.get("rows") or {}).get(job_id) if job_id else None
+        if row is not None:
+            evidence["last_job_outcome_at"] = _format_utc_instant(row[2]) if row[2] else None
+            evidence["last_job_outcome"] = row[3] or None
+        return evidence
+    if status != "running":
+        return evidence
+    row = (schedule.get("rows") or {}).get(job_id) if job_id else None
+    if row is None:
+        evidence["schedule_status"] = "group_unobserved"
+        return evidence
+    # The worker lease is the heartbeat that published this evidence. It is
+    # independent of the trigger: a trigger coming due says nothing about the
+    # worker, and a lapsed lease says nothing about when the group next runs.
+    # Both instants are naive UTC here.
+    expires = now + timedelta(
+        seconds=max(0, SCHEDULER_HEARTBEAT_STALE_SECONDS - (schedule.get("heartbeat_age_seconds") or 0))
+    )
+    if expires > now:
+        evidence["schedule_expires_at"] = _format_utc_instant(expires)
+    stored_next = _utc_naive(row[1]) if row[1] else None
+    if stored_next is not None and stored_next > now:
+        # Judged against this evidence instant: a trigger already due at the
+        # clock that measured the lease is not a future run.
+        evidence["scheduled_next_run_at"] = _format_utc_instant(stored_next)
+    evidence["scheduled_last_run_at"] = _format_utc_instant(row[2]) if row[2] else None
+    evidence["last_job_outcome_at"] = evidence["scheduled_last_run_at"]
+    evidence["last_job_outcome"] = row[3] or None
+    return evidence
+
+
+class FreshnessBucket(BaseModel):
+    label: str
+    timestamp_basis: str
+    scope: str
+    value_basis: str = VALUE_ICT_DATE
+    fetched_at: datetime | None = None
+    last_data_date: date | None = None
+    # `raw_last_data_date` keeps the meaning every older client already read:
+    # the latest row that carries a usable value. The unrestricted maximum is
+    # additive, so a raw-only newer row cannot make an old banner claim
+    # freshness against a stale usable date.
+    raw_last_data_date: date | None = None
+    latest_raw_data_date: date | None = None
+    usable_last_data_date: date | None = None
+    settled_last_data_date: date | None = None
+    # Additive: an unrestricted maximum that lies past the validated receipt
+    # (or past the absence of one). Null when the source cannot be judged at
+    # all — unavailable or future-dated — so it never overrides the reason that
+    # governs the date. A newer null-only row makes this true without activating
+    # the legacy continuity reason.
+    raw_ahead_of_validation: bool | None = None
+    age_days: float | None = None
+    age_basis: AgeBasis | None = None  # additive: unit of age_days, null when unmeasured
+    status: str  # legacy vocabulary: fresh | stale | critical | unknown
+    reason: str | None = None
+    detail: str | None = None
+    event_timing: str | None = None  # additive; not a health status
+
+
+class FreshnessResponse(BaseModel):
+    timestamp: datetime
+    overall: str  # legacy vocabulary: fresh | stale | critical
+    buckets: List[FreshnessBucket]
+
+
 @router.get("/freshness", response_model=FreshnessResponse)
 @cached(ttl=300, key_prefix="market_freshness")
 async def get_market_freshness(
     db: AsyncSession = Depends(get_db),
 ) -> FreshnessResponse:
-    from vnibb.models.trading import ForeignTrading
-
-    today = date.today()
-
-    prices_dt = (
-        await db.execute(
+    # Every observation is read before the evidence clock is taken: the clock
+    # that judges the payload is the response's own instant, never one that
+    # predates the last query it describes.
+    try:
+        prices_dt = (await db.execute(
             select(func.max(StockPrice.time)).where(StockPrice.interval == "1D")
-        )
-    ).scalar_one_or_none()
+        )).scalar_one_or_none()
+        prices_unavailable = False
+    except Exception as error:
+        logger.warning("public price observation unavailable: %s", type(error).__name__)
+        await db.rollback()
+        prices_dt, prices_unavailable = None, True
 
-    completed_foreign_dates = await _load_completed_foreign_settlement_dates(db, 100)
-    raw_foreign_dt = (
-        await db.execute(
-            select(func.max(ForeignTrading.trade_date)).where(
-                ForeignTrading.net_volume.is_not(None) | ForeignTrading.net_value.is_not(None),
-            )
-        )
-    ).scalar_one_or_none()
-    foreign_dt = (
-        (
-            await db.execute(
-                select(func.max(ForeignTrading.trade_date)).where(
-                    ForeignTrading.trade_date.in_(completed_foreign_dates),
-                    ForeignTrading.net_volume.is_not(None) | ForeignTrading.net_value.is_not(None),
-                )
-            )
-        ).scalar_one_or_none()
-        if completed_foreign_dates
-        else None
-    )
+    try:
+        completed = await _load_completed_foreign_settlement_dates(db, 100)
+        foreign = await _load_foreign_public_observations(db, completed)
+        foreign_unavailable = False
+    except Exception as error:
+        logger.warning("public foreign observation unavailable: %s", type(error).__name__)
+        await db.rollback()
+        foreign = {"raw": None, "usable": None, "validated": None}
+        foreign_unavailable = True
 
-    news_dt, news_crawled_dt = await _load_market_news_freshness(db)
+    try:
+        news_dt, news_crawled = await _load_market_news_freshness(db)
+        news_unavailable = False
+    except Exception as error:
+        logger.warning("public news observation unavailable: %s", type(error).__name__)
+        await db.rollback()
+        news_dt, news_crawled = None, None
+        news_unavailable = True
 
-    def _age(value) -> Optional[float]:
-        if value is None:
-            return None
-        if hasattr(value, "date"):
-            value = value.date()
-        try:
-            return float((today - value).days)
-        except TypeError:
-            return None
+    now = _utcnow_naive()
+    today = _market_today(now)
 
-    prices_age = _age(prices_dt)
-    foreign_age = _age(foreign_dt)
-    news_age = _age(news_dt)
+    prices_session = _session_day(prices_dt, VALUE_ICT_DATE)
+    prices_age, prices_basis = _session_age_days(prices_session, now)
+    prices_reason = None
+    if prices_unavailable:
+        prices_age, prices_basis, prices_reason = None, None, "observation_unavailable"
+    elif prices_session is not None and prices_session > today:
+        prices_age, prices_basis, prices_reason = None, None, "future_observation"
+    prices_status = _classify_status(prices_age, (2, 7), prices_reason)
 
+    foreign_age, foreign_basis = _session_age_days(foreign["validated"], now)
     foreign_reason = None
-    if raw_foreign_dt is not None and (foreign_dt is None or raw_foreign_dt > foreign_dt):
+    if foreign_unavailable:
+        foreign_age, foreign_basis, foreign_reason = None, None, "observation_unavailable"
+    elif foreign["validated"] is not None and foreign["validated"] > today:
+        foreign_age, foreign_basis, foreign_reason = None, None, "future_observation"
+    # Legacy predicate, unchanged: the filtered MAX older clients read as
+    # `raw_last_data_date` against the validated receipt. A null-only row that
+    # moves the unrestricted maximum never activated this reason before, and it
+    # does not activate it now.
+    elif foreign["usable"] is not None and (
+        foreign["validated"] is None or foreign["usable"] > foreign["validated"]
+    ):
         foreign_reason = "latest_sync_unsettled"
+    # A qualifier does not erase the validated receipt's own age.
+    foreign_status = _classify_status(foreign_age, (2, 7), foreign_reason)
+    # Additive: the raw-only condition the legacy reason deliberately omits.
+    # Null when nothing lets it be judged — unavailable, future-dated, or no
+    # unrestricted row at all — so it never overrides the reason that governs
+    # the date and never turns an absent observation into evidence.
+    raw_ahead_of_validation = (
+        None if foreign_unavailable or foreign_reason == "future_observation"
+        or foreign["raw"] is None
+        else foreign["validated"] is None or foreign["raw"] > foreign["validated"]
+    )
+    # The receipt search is bounded, so the availability and future-dated
+    # sentences keep precedence and every other sentence claims only what the
+    # examined evidence supports — never a global absence of validation. When
+    # there is no validated date at all, the legacy and additive paths share
+    # the same no-validated sentence; neither claims a date to be "beyond".
+    if foreign_reason == "observation_unavailable":
+        foreign_detail = "Observation unavailable"
+    elif foreign_reason == "future_observation":
+        foreign_detail = "Future-dated observation; sync health unknown."
+    elif foreign_reason == "latest_sync_unsettled" or raw_ahead_of_validation:
+        foreign_detail = (
+            "Newer raw rows were not validated by the evidence examined;"
+            " no continuity is implied."
+            if foreign["validated"] is not None
+            else "No validated observation date was found in the evidence examined;"
+                 " no continuity is implied."
+        )
+    else:
+        foreign_detail = "Drives foreign-flow widget and the Transaction Flow buckets."
+
+    news_age, news_basis, news_reason = _public_age_days(news_dt, now, VALUE_ICT_CLOCK)
+    if news_unavailable:
+        news_age, news_basis, news_reason = None, None, "observation_unavailable"
+    news_status = _classify_status(news_age, (1, 3), news_reason)
 
     buckets = [
         FreshnessBucket(
-            label="Daily prices",
-            timestamp_basis="time",
-            scope="daily_observations",
-            last_data_date=prices_dt.date() if hasattr(prices_dt, "date") else prices_dt,
-            age_days=prices_age,
-            status=_classify_age(prices_age, stale_threshold=2, critical_threshold=7),
-            detail=(
-                "Powers price charts, correlation matrix, beta 63D, and most quant widgets."
-            ),
+            label="Daily prices", timestamp_basis="time", scope="daily_observations",
+            value_basis=VALUE_ICT_DATE,
+            last_data_date=prices_session,
+            age_days=prices_age, age_basis=prices_basis, status=prices_status, reason=prices_reason,
+            detail=("Observation unavailable" if prices_reason == "observation_unavailable"
+                    else "Future-dated observation; sync health unknown."
+                    if prices_reason == "future_observation"
+                    else "Powers price charts, correlation matrix, beta 63D, and most quant widgets."),
         ),
         FreshnessBucket(
-            label="Foreign trading",
-            timestamp_basis="trade_date",
-            scope="validated_trade_dates",
-            last_data_date=foreign_dt,
-            raw_last_data_date=raw_foreign_dt,
-            settled_last_data_date=foreign_dt,
-            age_days=foreign_age,
-            status=_classify_age(foreign_age, stale_threshold=2, critical_threshold=7),
-            reason=foreign_reason,
-            detail=(
-                "Current rows await completed sync validation."
-                if foreign_reason
-                else "Drives foreign-flow widget and the Transaction Flow buckets."
-            ),
+            label="Foreign trading", timestamp_basis="trade_date", scope="validated_trade_dates",
+            value_basis=VALUE_ICT_DATE, last_data_date=foreign["validated"],
+            raw_last_data_date=foreign["usable"], usable_last_data_date=foreign["usable"],
+            latest_raw_data_date=foreign["raw"],
+            raw_ahead_of_validation=raw_ahead_of_validation,
+            settled_last_data_date=foreign["validated"], age_days=foreign_age,
+            age_basis=foreign_basis,
+            status=foreign_status, reason=foreign_reason, detail=foreign_detail,
         ),
         FreshnessBucket(
-            label="Market news",
-            timestamp_basis="published_date",
-            scope="published_articles",
-            fetched_at=news_crawled_dt,
-            last_data_date=news_dt.date() if hasattr(news_dt, "date") else news_dt,
-            age_days=news_age,
-            status=_classify_age(news_age, stale_threshold=1, critical_threshold=3),
-            detail="Article timestamps in News & Events tab.",
+            label="Market news", timestamp_basis="published_date", scope="published_articles",
+            value_basis=VALUE_ICT_CLOCK, fetched_at=news_crawled,
+            last_data_date=_session_day(news_dt, VALUE_ICT_CLOCK), age_days=news_age,
+            age_basis=news_basis,
+            status=news_status, reason=news_reason,
+            detail=("Observation unavailable" if news_reason == "observation_unavailable"
+                    else "Future-dated publication; sync health unknown."
+                    if news_reason == "future_observation"
+                    else "Publication and crawl times are independent dataset maxima."
+                    if news_crawled is not None else "Article timestamps in News & Events tab."),
         ),
     ]
-
-    statuses = [b.status for b in buckets]
-    if "critical" in statuses:
-        overall = "critical"
-    elif "stale" in statuses:
-        overall = "stale"
-    elif "unknown" in statuses:
-        overall = "stale"
-    else:
-        overall = "fresh"
-
+    statuses = [bucket.status for bucket in buckets]
+    overall = ("critical" if "critical" in statuses else
+               "stale" if "stale" in statuses or "unknown" in statuses else "fresh")
     return FreshnessResponse(
-        timestamp=datetime.utcnow(),
-        overall=overall,
-        buckets=buckets,
+        timestamp=now.replace(tzinfo=UTC), overall=overall, buckets=buckets
     )
 
-
-# Phase 2 — public per-source freshness for the Settings → Data Sources tab.
-#
-# This is a sibling to /api/v1/market/freshness that returns the more
-# granular per-table breakdown the operator already gets via the
-# admin-only /admin/database/freshness-summary, but trimmed to read-only
-# fields a logged-in (or anon) user can safely see. We keep the admin
-# endpoint as the source of truth for the long tail of internal tables;
-# the public endpoint exposes a curated subset relevant to product
-# behavior (prices, foreign flow, news, financials, etc.).
 
 class DataSourceEntry(BaseModel):
     key: str
@@ -4544,226 +4931,338 @@ class DataSourceEntry(BaseModel):
     description: str
     timestamp_basis: str
     scope: str
+    value_basis: str = VALUE_ICT_DATE
     fetched_at: Optional[datetime] = None
-    last_updated: Optional[datetime] = None
+    last_updated: datetime | None = None  # legacy shape/configured basis
     age_days: Optional[float] = None
-    status: str  # "fresh" | "stale" | "critical" | "unknown"
-    next_sync: Optional[str] = None
+    age_basis: AgeBasis | None = None  # additive: unit of age_days, null when unmeasured
+    status: str  # legacy vocabulary: fresh | stale | critical | unknown
+    next_sync: str | None = None  # informational configured cadence only
+    # Additive evidence: absent means unknown, never a prediction.
+    next_sync_label: str | None = None
+    stale_after_days: float | None = None
+    critical_after_days: float | None = None
+    raw_last_updated: str | None = None
+    usable_last_updated: str | None = None
+    validated_last_updated: str | None = None
+    crawler_last_seen: str | None = None
+    publication_scope: str | None = None
+    schedule_status: str | None = None
+    worker_heartbeat_at: str | None = None
+    schedule_expires_at: str | None = None
+    stopped_at: str | None = None
+    scheduled_next_run_at: str | None = None
+    scheduled_last_run_at: str | None = None
+    last_job_outcome_at: str | None = None
+    last_job_outcome: str | None = None
+    job_group: str | None = None
+    source_eligibility: str | None = None
+    reason: str | None = None
+    event_timing: str | None = None
+    # Corporate actions only: latest storage write instant (ISO UTC) or null.
+    # Separate from `last_updated`, which carries the calendar date. A write
+    # proves storage activity, never a successful sync or coverage.
+    event_storage_last_written_at: str | None = None
 
 
 class DataSourcesResponse(BaseModel):
     timestamp: datetime
     overall: str
     sources: List[DataSourceEntry]
+    # Additive: the server's own monotonic elapsed milliseconds from handler
+    # entry through the post-read evidence instant, floored and never negative.
+    # The client already waited this long, so it must not charge that span
+    # twice when it advances the evidence clock. Sampled once, at judgement.
+    evidence_read_ms: int
 
 
-# Curated public-safe set of sources. Each entry maps a stable `key` to:
-#   - a human-readable label and description,
-#   - the SQL table + timestamp column to inspect,
-#   - the freshness thresholds (in days) the FE uses to color the row,
-#   - the operator-facing schedule string from `core/scheduler.py`.
-#
-# Schedule strings are informational only; the truth lives in
-# scheduler.py. Keep them in sync if the cron triggers change.
+# Curated public-safe sources. `next_sync` preserves the legacy operator
+# string; it is never interpreted as a run prediction. The corrected cadence
+# strings match the registered jobs for this checkout.
 _PUBLIC_SOURCES: list[dict[str, Any]] = [
-    {
-        "key": "daily_prices",
-        "label": "Daily prices",
-        "description": "Powers price charts, correlation matrix, beta 63D, and most quant widgets.",
-        "table": "stock_prices",
-        "timestamp_column": "time",
-        "scope": "daily_observations",
-        "filter": "interval='1D'",
-        "stale": 2,
-        "critical": 7,
-        "next_sync": "Daily 09:00 UTC (16:00 VNT)",
-    },
-    {
-        "key": "foreign_trading",
-        "label": "Foreign trading",
-        "description": "Foreign Flow widget and Transaction Flow buckets.",
-        "table": "foreign_trading",
-        "timestamp_column": "trade_date",
-        "scope": "raw_stored_rows",
-        "stale": 2,
-        "critical": 7,
-        "next_sync": "Daily 09:20 UTC + intraday every 5 min during market hours",
-    },
-    {
-        "key": "market_news",
-        "label": "Market news",
-        "description": "Vietnam market news feed (News & Events tab).",
-        "table": "market_news",
-        "timestamp_column": "published_date",
-        "scope": "published_articles",
-        "stale": 1,
-        "critical": 3,
-        "next_sync": "Every hour at :00 UTC",
-    },
-    {
-        "key": "company_news",
-        "label": "Company news",
-        "description": "Per-symbol news cards on Fundamentals tabs.",
-        "table": "company_news",
-        "timestamp_column": "published_date",
-        "scope": "published_articles",
-        "stale": 2,
-        "critical": 7,
-        "next_sync": "Daily 10:30 UTC supplemental sync",
-    },
-    {
-        "key": "financial_ratios",
-        "label": "Financial ratios",
-        "description": "P/E, ROE, valuation ratios used in screening, peer comparison, and risk dashboard.",
-        "table": "financial_ratios",
-        "timestamp_column": "updated_at",
-        "scope": "sync_storage_timestamps",
-        "stale": 30,
-        "critical": 90,
-        "next_sync": "Daily 09:00 UTC",
-    },
-    {
-        "key": "rs_rating",
-        "label": "RS rating",
-        "description": "Relative-strength leaders/laggards rankings.",
-        # RS ratings are a column on screener_snapshots, written by
-        # `rs_rating_sync` via `ScreenerSnapshot.rs_rating`. There is no
-        # `rs_rating_snapshots` table; probing one raised
-        # UndefinedTableError, which aborted the shared session and made
-        # every later probe in this list report `null`.
-        "table": "screener_snapshots",
-        "timestamp_column": "snapshot_date",
-        "scope": "stored_snapshots",
-        "filter": "rs_rating IS NOT NULL",
-        "stale": 2,
-        "critical": 7,
-        "next_sync": "Daily 09:10 UTC",
-    },
-    {
-        "key": "screener_snapshot",
-        "label": "Screener snapshot",
-        "description": "Screening universe used for peer lookup and quant filters.",
-        "table": "screener_snapshots",
-        "timestamp_column": "snapshot_date",
-        "scope": "stored_snapshots",
-        "stale": 2,
-        "critical": 7,
-        "next_sync": "Daily 09:00 UTC",
-    },
-    {
-        "key": "company_events",
-        "label": "Corporate actions",
-        "description": "Dividends, AGMs, and splits in Events Calendar.",
-        "table": "company_events",
-        "timestamp_column": "event_date",
-        "scope": "scheduled_events",
-        "stale": 14,
-        "critical": 60,
-        "next_sync": "Daily 10:30 UTC supplemental sync",
-    },
-    {
-        "key": "shareholders",
-        "label": "Shareholders",
-        "description": "Major shareholder disclosures.",
-        "table": "shareholders",
-        "timestamp_column": "updated_at",
-        "scope": "sync_storage_timestamps",
-        "stale": 30,
-        "critical": 180,
-        "next_sync": "Daily 10:30 UTC supplemental sync",
-    },
+    {"key": "daily_prices", "label": "Daily prices",
+     "description": "Powers price charts, correlation matrix, beta 63D, and most quant widgets.",
+     "table": "stock_prices", "timestamp_column": "time", "value_basis": VALUE_ICT_DATE,
+     "scope": "daily_observations", "filter": StockPrice.interval == "1D",
+     "stale": 2, "critical": 7, "session_age": True,
+     "next_sync": "Daily 09:00 UTC (16:00 VNT)"},
+    {"key": "foreign_trading", "label": "Foreign trading",
+     "description": "Foreign Flow widget and Transaction Flow buckets.",
+     "table": "foreign_trading", "timestamp_column": "trade_date", "value_basis": VALUE_ICT_DATE,
+     "scope": "raw_stored_rows", "stale": 2, "critical": 7, "session_age": True,
+     # `daily_trading_sync` is the only scheduled `ForeignTrading` writer; the
+     # intraday rotation writes ticks and order books, not this table.
+     "next_sync": "Daily 09:20 UTC trading-flow sync"},
+    {"key": "market_news", "label": "Market news",
+     "description": "Vietnam market news feed (News & Events tab).",
+     "table": "market_news", "timestamp_column": "published_date", "value_basis": VALUE_ICT_CLOCK,
+     "scope": "published_articles", "stale": 1, "critical": 3,
+     "next_sync": "Every hour at :00 UTC"},
+    {"key": "company_news", "label": "Company news",
+     "description": "Per-symbol news cards on Fundamentals tabs.",
+     "table": "company_news", "timestamp_column": "published_date", "value_basis": VALUE_UTC,
+     "scope": "published_articles", "stale": 2, "critical": 7,
+     "next_sync": "Daily 10:30 UTC supplemental sync"},
+    {"key": "financial_ratios", "label": "Financial ratios",
+     "description": "P/E, ROE, valuation ratios used in screening, peer comparison, and risk dashboard.",
+     "table": "financial_ratios", "timestamp_column": "updated_at", "value_basis": VALUE_UTC,
+     "scope": "sync_storage_timestamps", "stale": 30, "critical": 90,
+     "next_sync": "Daily 18:00 UTC (continuation; complete cycles reused 30 days)"},
+    {"key": "rs_rating", "label": "RS rating",
+     "description": "Relative-strength leaders/laggards rankings.",
+     "table": "screener_snapshots", "timestamp_column": "snapshot_date", "value_basis": VALUE_ICT_DATE,
+     "scope": "stored_snapshots", "filter": ScreenerSnapshot.rs_rating.is_not(None),
+     "stale": 2, "critical": 7, "session_age": True, "next_sync": "Daily 09:10 UTC"},
+    {"key": "screener_snapshot", "label": "Screener snapshot",
+     "description": "Screening universe used for peer lookup and quant filters.",
+     "table": "screener_snapshots", "timestamp_column": "snapshot_date", "value_basis": VALUE_ICT_DATE,
+     "scope": "stored_snapshots", "stale": 2, "critical": 7, "session_age": True,
+     "next_sync": "Daily 09:00 UTC"},
+    {"key": "company_events", "label": "Corporate actions",
+     "description": "Dividends, AGMs, and splits in Events Calendar.",
+     "table": "company_events", "timestamp_column": "event_date", "value_basis": VALUE_ICT_DATE,
+     "scope": "scheduled_events", "stale": 14, "critical": 60,
+     "next_sync": "Daily 09:00 UTC daily sync (corporate-action stage)"},
+    {"key": "shareholders", "label": "Shareholders",
+     "description": "Major shareholder disclosures.",
+     "table": "shareholders", "timestamp_column": "updated_at", "value_basis": VALUE_UTC,
+     "scope": "sync_storage_timestamps", "stale": 30, "critical": 180,
+     "next_sync": "Daily 10:30 UTC supplemental sync"},
 ]
 
 
+def _source_max_column(spec: dict[str, Any]):
+    from vnibb.models.company import Shareholder
+    from vnibb.models.market_news import MarketNews
+    from vnibb.models.news import CompanyEvent, CompanyNews
+
+    columns = {
+        "stock_prices": StockPrice.time,
+        "company_news": CompanyNews.published_date,
+        "financial_ratios": FinancialRatio.updated_at,
+        "screener_snapshots": ScreenerSnapshot.snapshot_date,
+        "company_events": CompanyEvent.event_date,
+        "shareholders": Shareholder.updated_at,
+    }
+    column = columns.get(spec["table"])
+    if column is None:  # pragma: no cover - guarded by _PUBLIC_SOURCES
+        raise LookupError(f"no typed observation column for {spec['table']}")
+    return MarketNews.published_date if spec["key"] == "market_news" else column
+
+
+async def _probe_source_max(db: AsyncSession, spec: dict[str, Any]):
+    """One typed aggregate; failures are isolated by the caller."""
+    column = _source_max_column(spec)
+    statement = select(func.max(column))
+    if spec.get("filter") is not None:
+        statement = statement.where(spec["filter"])
+    value = (await db.execute(statement)).scalar_one_or_none()
+    # SQLite can hand back a date/time string for an aggregate; interpret it in
+    # the column's own declared type so the age helper always gets a typed value.
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            try:
+                value = date.fromisoformat(value[:10])
+            except ValueError:  # pragma: no cover - unparsable legacy value
+                return None
+        python_type = getattr(getattr(column, "type", None), "python_type", None)
+        if python_type is date:
+            return value.date() if isinstance(value, datetime) else value
+    return value
+
+
+async def _probe_event_storage_write(db: AsyncSession) -> datetime | None:
+    """Latest corporate-action write instant, independent of the event date.
+
+    `company_events.event_date` is calendar data; `updated_at` is when a row was
+    last written. Storage activity is not a successful sync and says nothing
+    about coverage, so the two are published separately.
+    """
+    from vnibb.models.news import CompanyEvent
+
+    value = (await db.execute(select(func.max(CompanyEvent.updated_at)))).scalar_one_or_none()
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:  # pragma: no cover - unparsable legacy value
+            return None
+    return value
+
+
 @router.get("/data-sources/freshness", response_model=DataSourcesResponse)
-@cached(ttl=300, key_prefix="data_sources_freshness")
 async def get_data_sources_freshness(
     db: AsyncSession = Depends(get_db),
 ) -> DataSourcesResponse:
-    """Public per-source freshness summary for Settings → Data Sources.
+    """Read-only Settings view. Refresh/re-fetch only; never starts a job."""
+    # Entry instant on the same monotonic clock the response publishes, so the
+    # client can discount the wait that already elapsed on this server.
+    requested = _monotonic()
+    # Phase 1 — every read. Nothing is judged here: the evidence clock is taken
+    # after the last query returns, so no field describes an instant that
+    # predates the data it summarises.
+    schedule_rows = await _load_scheduler_rows(db)
+    # Preloads are optional and independently guarded: one unavailable table
+    # cannot take down the whole response.
+    try:
+        completed_dates = await _load_completed_foreign_settlement_dates(db, 100)
+        foreign = await _load_foreign_public_observations(db, completed_dates)
+        foreign_unavailable = False
+    except Exception as error:
+        logger.warning("public foreign observation unavailable: %s", type(error).__name__)
+        await db.rollback()
+        foreign = {"raw": None, "usable": None, "validated": None}
+        foreign_unavailable = True
+    try:
+        news_published, news_crawled = await _load_market_news_freshness(db)
+        news_unavailable = False
+    except Exception as error:
+        logger.warning("public news observation unavailable: %s", type(error).__name__)
+        await db.rollback()
+        news_published, news_crawled = None, None
+        news_unavailable = True
 
-    Read-only and rate-limited via the global cache TTL. Returns one row
-    per curated source with last-updated date, age in days, color status
-    bucket, and the human-readable schedule operators should expect.
-    """
+    probes: dict[str, dict[str, Any]] = {}
+    for spec in _PUBLIC_SOURCES:
+        key = spec["key"]
+        probe: dict[str, Any] = {"value": None, "fetched_at": None,
+                                 "unavailable": False, "storage_written_at": None}
+        try:
+            if key == "market_news":
+                probe["value"] = news_published
+                probe["fetched_at"] = news_crawled
+                probe["unavailable"] = news_unavailable
+            elif key == "foreign_trading":
+                probe["value"] = foreign["validated"]
+                probe["unavailable"] = foreign_unavailable
+            else:
+                probe["value"] = await _probe_source_max(db, spec)
+        except Exception as error:
+            logger.warning("data-sources freshness probe failed for %s: %s",
+                           spec["table"], type(error).__name__)
+            await db.rollback()
+            probe["unavailable"] = True
+        if key == "company_events":
+            # The calendar date and the ingestion write are separate evidence.
+            # A freshly written calendar proves storage activity, never a
+            # successful sync or coverage; a date alone proves neither.
+            try:
+                probe["storage_written_at"] = await _probe_event_storage_write(db)
+            except Exception as error:
+                logger.warning("corporate-action storage write unavailable: %s",
+                               type(error).__name__)
+                await db.rollback()
+        probes[key] = probe
 
-    today = date.today()
+    # Phase 2 — evidence clock, then judgement, then the response built from it.
+    # The monotonic span brackets the wall-clock sample itself: it covers every
+    # read plus the instant it was stamped, and is measured once here so no
+    # later recomputation can drift from the clock that judged these fields.
+    now = _utcnow_naive()
+    evidence_read_ms = max(0, int((_monotonic() - requested) * 1000))
+    schedule = _schedule_evidence(schedule_rows, now)
+    today = _market_today(now)
+
     sources: list[DataSourceEntry] = []
-    statuses: list[str] = []
+    health_statuses: list[str] = []
 
     for spec in _PUBLIC_SOURCES:
-        last_value: Optional[datetime] = None
-        fetched_at: Optional[datetime] = None
-        try:
-            if spec["key"] == "market_news":
-                last_value, fetched_at = await _load_market_news_freshness(db)
-            else:
-                sql = (
-                    f'SELECT MAX("{spec["timestamp_column"]}") FROM "{spec["table"]}"'
-                )
-                if spec.get("filter"):
-                    sql += f' WHERE {spec["filter"]}'
-                res = await db.execute(text(sql))
-                last_value = res.scalar()
-        except Exception as e:
-            logger.warning(
-                "data-sources freshness probe failed for %s: %s", spec["table"], e
-            )
-            last_value = None
-            # A failed statement leaves the session's transaction in an
-            # aborted state. Without an explicit rollback every subsequent
-            # probe in this loop fails too, so ONE bad spec used to report
-            # `null` for all the feeds that came after it. Roll back so each
-            # feed's freshness is judged on its own.
-            try:
-                await db.rollback()
-            except Exception:  # pragma: no cover - rollback of a dead session
-                logger.warning(
-                    "could not roll back after failed probe for %s", spec["table"]
-                )
+        key = spec["key"]
+        probe = probes[key]
+        last_value: datetime | date | None = probe["value"]
+        fetched_at: Optional[datetime] = probe["fetched_at"]
+        reason: str | None = "observation_unavailable" if probe["unavailable"] else None
+        raw_updated = usable_updated = validated_updated = None
+        event_timing: str | None = None
+        if key == "foreign_trading":
+            # The legacy field is the unrestricted raw maximum. Health is
+            # judged on the validated date only; no "through" continuity.
+            raw_updated = _iso_value(foreign["raw"])
+            usable_updated = _iso_value(foreign["usable"])
+            validated_updated = _iso_value(foreign["validated"])
+            if reason is None:
+                if foreign["raw"] is not None and foreign["validated"] is None:
+                    reason = "awaiting_settlement_validation"
+                elif (foreign["raw"] is not None and foreign["validated"] is not None
+                      and foreign["raw"] > foreign["validated"]):
+                    reason = "latest_sync_unsettled"
 
         age_days: Optional[float] = None
-        last_dt: Optional[datetime] = None
-        if last_value is not None:
-            if hasattr(last_value, "date") and not isinstance(last_value, date):
-                last_dt = last_value
-                age_days = float((today - last_value.date()).days)
-            elif isinstance(last_value, datetime):
-                last_dt = last_value
-                age_days = float((today - last_value.date()).days)
-            elif isinstance(last_value, date):
-                last_dt = datetime(last_value.year, last_value.month, last_value.day)
-                age_days = float((today - last_value).days)
-
-        status = _classify_age(
-            age_days, stale_threshold=spec["stale"], critical_threshold=spec["critical"]
-        )
-        statuses.append(status)
-        sources.append(
-            DataSourceEntry(
-                key=spec["key"],
-                label=spec["label"],
-                description=spec["description"],
-                timestamp_basis=spec["timestamp_column"],
-                scope=spec["scope"],
-                fetched_at=fetched_at,
-                last_updated=last_dt,
-                age_days=age_days,
-                status=status,
-                next_sync=spec.get("next_sync"),
+        age_basis: AgeBasis | None = None
+        if key == "company_events" and isinstance(last_value, date) and not isinstance(last_value, datetime):
+            # Calendar timing is additive information. It is not a sync age
+            # unless the ingestion write itself can be measured.
+            if last_value > today:
+                event_timing = "upcoming"
+                reason = "future_event_date"
+            elif last_value == today:
+                event_timing = "current"
+                reason = "current_event_date"
+            else:
+                event_timing = "past"
+                reason = "event_date_only"
+        elif key == "company_events":
+            # No event date to classify. Storage evidence, when present, is
+            # published in its own separate field rather than merged here.
+            event_timing = "unknown"
+            reason = reason or "observation_unavailable"
+        elif spec.get("session_age"):
+            observed = _session_day(last_value, spec["value_basis"])
+            age_days, age_basis = _session_age_days(observed, now)
+            if observed is not None and observed > today:
+                age_days, age_basis, reason = None, None, "future_observation"
+        else:
+            age_days, age_basis, future_reason = _public_age_days(
+                last_value, now, spec["value_basis"]
             )
-        )
+            if future_reason:
+                reason = reason or future_reason
 
-    if "critical" in statuses:
-        overall = "critical"
-    elif "stale" in statuses or "unknown" in statuses:
-        overall = "stale"
-    else:
-        overall = "fresh"
+        status = _classify_status(age_days, (spec["stale"], spec["critical"]), reason)
+        # A corporate-action calendar date is not ingestion evidence, so it
+        # never decides the pipeline-wide health label.
+        if key != "company_events":
+            health_statuses.append(status)
+        evidence = _source_schedule_evidence(schedule, key, now)
+        producer = _SOURCE_PRODUCERS.get(key, {})
 
+        sources.append(DataSourceEntry(
+            key=key, label=spec["label"], description=spec["description"],
+            timestamp_basis=spec["timestamp_column"], scope=spec["scope"],
+            value_basis=spec["value_basis"], fetched_at=fetched_at,
+            last_updated=_legacy_last_updated(
+                foreign["raw"] if key == "foreign_trading" else last_value
+            ),
+            age_days=age_days, age_basis=age_basis, status=status, next_sync=spec.get("next_sync"),
+            next_sync_label="Configured cadence" if spec.get("next_sync") else None,
+            stale_after_days=float(spec["stale"]), critical_after_days=float(spec["critical"]),
+            raw_last_updated=raw_updated, usable_last_updated=usable_updated,
+            validated_last_updated=validated_updated,
+            crawler_last_seen=_iso_value(fetched_at),
+            publication_scope=("dataset_maxima" if key in {"market_news", "company_news"} else None),
+            # Storage-write evidence belongs to the source that has two
+            # independent clocks; every other row leaves it null.
+            event_storage_last_written_at=(
+                _iso_value(probe["storage_written_at"]) if key == "company_events" else None
+            ),
+            schedule_status=evidence["schedule_status"],
+            worker_heartbeat_at=evidence["worker_heartbeat_at"],
+            schedule_expires_at=evidence["schedule_expires_at"],
+            stopped_at=evidence.get("stopped_at"),
+            scheduled_next_run_at=evidence["scheduled_next_run_at"],
+            scheduled_last_run_at=evidence["scheduled_last_run_at"],
+            last_job_outcome_at=evidence["last_job_outcome_at"],
+            last_job_outcome=evidence["last_job_outcome"],
+            job_group=evidence["job_group"],
+            source_eligibility=("active" if producer.get("active") is True
+                                 else "pending" if producer.get("active") is False else "unknown"),
+            reason=reason, event_timing=event_timing,
+        ))
+
+    overall = ("critical" if "critical" in health_statuses else
+               "stale" if "stale" in health_statuses or "unknown" in health_statuses else "fresh")
     return DataSourcesResponse(
-        timestamp=datetime.utcnow(), overall=overall, sources=sources
+        timestamp=now.replace(tzinfo=UTC), overall=overall, sources=sources,
+        evidence_read_ms=evidence_read_ms,
     )
-
-
-

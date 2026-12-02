@@ -6,9 +6,9 @@ from datetime import date
 
 import httpx
 import pytest
-from vnibb.core.config import settings
+from vnibb.core.config import settings as app_settings
 from vnibb.core.exceptions import ProviderError
-from vnibb.providers import dnse
+from vnibb.providers import dnse_daily as dnse
 
 
 # Assembled at runtime so these are not API-key-shaped literals for secret
@@ -36,13 +36,13 @@ def test_signature_matches_documented_signing_string():
 
 def test_parse_ohlc_maps_epoch_seconds_to_session_dates():
     rows = dnse.parse_ohlc(
-        {"t": [1790820000, 1790906400], "o": [59.4, 59.0], "h": [59.6, 59.0],
-         "l": [58.5, 57.3], "c": [58.6, 57.3], "v": [3690200, 3579300]},
+        {"t": [946864800, 946951200], "o": [1.25, 1.5], "h": [1.75, 2.25],
+         "l": [0.75, 1.0], "c": [1.5, 2.0], "v": [17, 29]},
         price_unit="THOUSAND_VND",
     )
-    assert [row["time"] for row in rows] == [date(2026, 10, 1), date(2026, 10, 2)]
-    assert rows[0]["close"] == 58.6
-    assert rows[0]["volume"] == 3690200
+    assert [row["time"] for row in rows] == [date(2000, 1, 3), date(2000, 1, 4)]
+    assert rows[0]["close"] == 1.5
+    assert rows[0]["volume"] == 17
     assert rows[0]["price_unit"] == "THOUSAND_VND"
 
 
@@ -54,10 +54,12 @@ def test_parse_ohlc_rejects_non_object_payload():
 @pytest.mark.parametrize(
     "payload",
     [
-        {"t": [1790820000, 1790906400], "o": [59.4], "h": [59.6, 59.0],
-         "l": [58.5, 57.3], "c": [58.6, 57.3], "v": [1, 2]},
-        {"t": [1790820000], "o": [59.4], "h": [59.6], "l": [58.5], "c": [58.6]},
-        {"t": [1790820000], "o": 59.4, "h": [59.6], "l": [58.5], "c": [58.6], "v": [1]},
+        {},
+        {"t": [], "o": [], "h": [], "l": [], "c": []},
+        {"t": [946864800, 946951200], "o": [1.25], "h": [1.75, 2.25],
+         "l": [0.75, 1.0], "c": [1.5, 2.0], "v": [1, 2]},
+        {"t": [946864800], "o": [1.25], "h": [1.75], "l": [0.75], "c": [1.5]},
+        {"t": [946864800], "o": 1.25, "h": [1.75], "l": [0.75], "c": [1.5], "v": [1]},
         {"t": ["not-a-date"], "o": [1], "h": [1], "l": [1], "c": [1], "v": [1]},
     ],
 )
@@ -67,7 +69,7 @@ def test_parse_ohlc_reports_malformed_columns_as_provider_errors(payload):
 
 
 def _row(**overrides):
-    bar = {"t": [1790820000], "o": [59.4], "h": [59.6], "l": [58.5], "c": [58.6], "v": [100]}
+    bar = {"t": [946864800], "o": [1.25], "h": [1.75], "l": [0.75], "c": [1.5], "v": [17]}
     bar.update(overrides)
     return bar
 
@@ -77,6 +79,21 @@ def test_parse_ohlc_reports_out_of_range_epoch_as_provider_error(stamp):
     """An absurd timestamp used to escape as OverflowError/OSError and kill the run."""
     with pytest.raises(ProviderError):
         dnse.parse_ohlc(_row(t=[stamp]), price_unit="THOUSAND_VND")
+
+
+@pytest.mark.parametrize("stamp", [True, False, 946864800.5])
+def test_parse_ohlc_rejects_fractional_and_boolean_timestamps(stamp):
+    with pytest.raises(ProviderError):
+        dnse.parse_ohlc(_row(t=[stamp]), price_unit="THOUSAND_VND")
+
+
+def test_parse_ohlc_maps_session_to_ict_date():
+    rows = dnse.parse_ohlc(_row(t=[946843200]), price_unit="THOUSAND_VND")
+    assert rows[0]["time"] == date(2000, 1, 3)
+
+
+def test_parse_ohlc_accepts_explicitly_empty_columns():
+    assert dnse.parse_ohlc({name: [] for name in "tohlcv"}, price_unit="THOUSAND_VND") == []
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
@@ -100,11 +117,47 @@ def test_parse_ohlc_accepts_a_genuine_zero_volume():
     assert isinstance(rows[0]["volume"], int)
 
 
+@pytest.mark.parametrize("value", [1.5, True, False])
+def test_fractional_or_boolean_volume_is_rejected(value):
+    with pytest.raises(ProviderError):
+        dnse.parse_ohlc(_row(v=[value]), price_unit="THOUSAND_VND")
+
+
+def test_integer_volume_is_preserved():
+    rows = dnse.parse_ohlc(_row(v=[7]), price_unit="THOUSAND_VND")
+    assert rows[0]["volume"] == 7
+
+
+@pytest.mark.parametrize("value", [1.5, True, False, 0, 7])
+@pytest.mark.asyncio
+async def test_fetch_daily_bars_validates_json_volume(enabled, monkeypatch, value):
+    real_client = httpx.AsyncClient
+    response = httpx.Response(200, json=_row(v=[value]))
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(lambda request: response), **kwargs),
+    )
+    if value is True or value is False or value == 1.5:
+        with pytest.raises(ProviderError, match="non-integer volume"):
+            await dnse.fetch_daily_bars("VNM", "2000-01-03", "2000-01-04")
+    else:
+        rows = await dnse.fetch_daily_bars("VNM", "2000-01-03", "2000-01-04")
+        assert rows[0]["volume"] == value
+
+
+# The production gate is deliberately fixed-close: a source-rights acceptance
+# needs a code change, so the guard must stay authoritative even when an
+# operator supplies enabled/configured settings. Pin it once here, and restore
+# it in the negative test so an autouse fixture cannot leave a bypass behind.
+ACTUAL_SOURCE_AUTHORIZATION_GUARD = dnse._require_source_authorization
+
+
 @pytest.fixture
 def enabled(monkeypatch):
-    monkeypatch.setattr(settings, "dnse_enabled", True)
-    monkeypatch.setattr(settings, "dnse_api_key", KEY)
-    monkeypatch.setattr(settings, "dnse_api_secret", SECRET)
+    monkeypatch.setattr(app_settings, "dnse_enabled", True)
+    monkeypatch.setattr(app_settings, "dnse_api_key", KEY)
+    monkeypatch.setattr(app_settings, "dnse_api_secret", SECRET)
+    monkeypatch.setattr(dnse, "_require_source_authorization", lambda: None)
 
 
 def _transport(response: httpx.Response, seen: list[httpx.Request]):
@@ -113,6 +166,34 @@ def _transport(response: httpx.Response, seen: list[httpx.Request]):
         return response
 
     return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_authorization_denial_precedes_transport_when_enabled_and_configured(monkeypatch):
+    """Enabled plus complete credentials must not outrank the source gate."""
+    monkeypatch.setenv("DNSE_ENABLED", "true")
+    monkeypatch.setenv("DNSE_API_KEY", KEY)
+    monkeypatch.setenv("DNSE_API_SECRET", SECRET)
+    monkeypatch.setattr(dnse, "_get_settings", lambda: type(app_settings)(_env_file=None))
+    assert dnse._get_settings().dnse_enabled
+
+    called: list[str] = []
+
+    def forbidden(*args, **kwargs):
+        called.append("forbidden")
+        raise AssertionError("authorization denial must precede transport and credentials")
+
+    monkeypatch.setattr(dnse, "_require_source_authorization", ACTUAL_SOURCE_AUTHORIZATION_GUARD)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(dnse, "_credentials", forbidden)
+    with pytest.raises(dnse.DNSEAuthorizationError) as caught:
+        await dnse.dnse_get("/price/ohlc")
+
+    assert caught.value.reason == "dnse_authorization_missing"
+    assert called == []
+    rendered = str(caught.value) + repr(caught.value)
+    for sentinel in (KEY, SECRET):
+        assert sentinel not in rendered
 
 
 @pytest.mark.asyncio
@@ -127,7 +208,7 @@ async def test_error_body_is_never_rendered_into_the_exception(enabled, monkeypa
             httpx.Response(401, json=body), seen
         ), **kwargs)
 
-    monkeypatch.setattr(dnse.httpx, "AsyncClient", client_factory)
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(ProviderError) as caught:
             await dnse.dnse_get("/price/ohlc", {"symbol": "VNM"})
@@ -146,7 +227,7 @@ async def test_signature_header_is_not_logged(enabled, monkeypatch, caplog):
     seen: list[httpx.Request] = []
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        dnse.httpx, "AsyncClient",
+        httpx, "AsyncClient",
         lambda **kwargs: real_client(transport=_transport(httpx.Response(200, json={}), seen), **kwargs),
     )
     with caplog.at_level(logging.DEBUG, logger="vnibb.providers.dnse"):
@@ -182,7 +263,7 @@ async def test_signature_and_secret_survive_no_failure_path(enabled, monkeypatch
                               json={"code": "OA-401", "message": f"echo {SECRET}"})
 
     monkeypatch.setattr(
-        dnse.httpx, "AsyncClient",
+        httpx, "AsyncClient",
         lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
     )
     with caplog.at_level(logging.DEBUG, logger="vnibb.providers.dnse"):
@@ -207,7 +288,7 @@ async def test_signature_and_secret_survive_no_failure_path(enabled, monkeypatch
 async def test_documented_error_code_is_kept(enabled, monkeypatch, code):
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        dnse.httpx, "AsyncClient",
+        httpx, "AsyncClient",
         lambda **kwargs: real_client(transport=_transport(
             httpx.Response(401, json={"code": code}), []), **kwargs),
     )
@@ -218,15 +299,14 @@ async def test_documented_error_code_is_kept(enabled, monkeypatch, code):
 
 @pytest.mark.parametrize(
     "code",
-    ["ABCDEFGHIJKLMNOPQRSTUVWX01234567", "sk-live-abcdefghij0123456789", "OA-1234", "oa-401",
-     "OA-40", "OA-401\nleak", f"{KEY}", "X" * 32],
+    ["opaque-upstream-code", "OA-1234", "oa-401", "OA-40", "OA-401\nleak", KEY, "X" * 32],
 )
 @pytest.mark.asyncio
 async def test_non_documented_code_is_dropped_from_the_message(enabled, monkeypatch, code):
     """A permissive shape would let a body smuggle a 32-char token into the receipt."""
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        dnse.httpx, "AsyncClient",
+        httpx, "AsyncClient",
         lambda **kwargs: real_client(transport=_transport(
             httpx.Response(400, json={"code": code}), []), **kwargs),
     )
@@ -241,9 +321,10 @@ async def test_non_documented_code_is_dropped_from_the_message(enabled, monkeypa
 
 @pytest.mark.asyncio
 async def test_credentials_refused_when_dnse_disabled(monkeypatch):
-    monkeypatch.setattr(settings, "dnse_enabled", False)
-    monkeypatch.setattr(settings, "dnse_api_key", "key")
-    monkeypatch.setattr(settings, "dnse_api_secret", "secret")
+    monkeypatch.setattr(dnse, "_require_source_authorization", lambda: None)
+    monkeypatch.setattr(app_settings, "dnse_enabled", False)
+    monkeypatch.setattr(app_settings, "dnse_api_key", "key")
+    monkeypatch.setattr(app_settings, "dnse_api_secret", "secret")
     with pytest.raises(dnse.DNSEConfigError) as caught:
         await dnse.dnse_get("/price/ohlc")
     assert caught.value.reason == dnse.DNSE_DISABLED
@@ -251,18 +332,19 @@ async def test_credentials_refused_when_dnse_disabled(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_credentials_refused_when_incomplete(monkeypatch):
-    monkeypatch.setattr(settings, "dnse_enabled", True)
-    monkeypatch.setattr(settings, "dnse_api_key", "key")
-    monkeypatch.setattr(settings, "dnse_api_secret", "")
+    monkeypatch.setattr(dnse, "_require_source_authorization", lambda: None)
+    monkeypatch.setattr(app_settings, "dnse_enabled", True)
+    monkeypatch.setattr(app_settings, "dnse_api_key", "key")
+    monkeypatch.setattr(app_settings, "dnse_api_secret", "")
     with pytest.raises(dnse.DNSEConfigError):
         await dnse.dnse_get("/price/ohlc")
 
 
 def test_settings_never_render_dnse_credentials():
-    configured = type(settings)(dnse_enabled=True, dnse_api_key=KEY, dnse_api_secret=SECRET)
+    configured = type(app_settings)(dnse_enabled=True, dnse_api_key=KEY, dnse_api_secret=SECRET)
     assert KEY not in repr(configured) and SECRET not in repr(configured)
     assert KEY not in str(configured) and SECRET not in str(configured)
     dumped = configured.model_dump()
     assert "dnse_api_key" not in dumped and "dnse_api_secret" not in dumped
     # The declared default stays off regardless of what the environment sets.
-    assert type(settings).model_fields["dnse_enabled"].default is False
+    assert type(app_settings).model_fields["dnse_enabled"].default is False

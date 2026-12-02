@@ -69,6 +69,7 @@ export function WidgetHealthChip({ health, details }: WidgetHealthChipProps) {
   const Icon = presentation.icon;
   const observation = formatSourceObservation(details?.updatedAt);
   const fetchedDate = toDate(details?.fetchedAt);
+  const failedDate = toDate(details?.failedAt);
   const detail = details?.admissionReason ?? health.detail;
 
   return (

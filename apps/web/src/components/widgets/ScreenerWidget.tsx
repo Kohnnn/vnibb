@@ -327,7 +327,16 @@ export function ScreenerWidget({
     onDataChange,
 }: ScreenerWidgetProps) {
     const { state, activeDashboard, activeTab, addWidget, createDashboard, createTab, updateWidget } = useDashboard();
-    const widgetLocation = useDashboardWidget(id);
+    const fallbackWidgetLocation = useDashboardWidget(id);
+    const activeDashboardId = activeDashboard?.id;
+    const activeTabId = activeTab?.id;
+    const activeTabWidgets = activeTab?.widgets;
+    const activeWidgetLocation = useMemo(() => {
+        if (!activeDashboardId || !activeTabId) return null;
+        const widget = activeTabWidgets?.find((item) => item.id === id);
+        return widget ? { dashboardId: activeDashboardId, tabId: activeTabId, widget } : null;
+    }, [activeDashboardId, activeTabId, activeTabWidgets, id]);
+    const widgetLocation = activeWidgetLocation ?? fallbackWidgetLocation;
 
     const persistedQuickFilters = useMemo(() => parseActiveFilters(config?.quickFilters), [config]);
     const persistedAdvancedFilters = useMemo(() => parseFilterGroup(config?.advancedFilters), [config]);
@@ -381,23 +390,6 @@ export function ScreenerWidget({
         localSearches: new Set<string>(),
         externalSearch: null as string | null,
     });
-    const searchInstanceChanged = searchSyncRef.current.instanceKey !== searchInstanceKey;
-    const persistedSearchChanged = searchSyncRef.current.persistedSearch !== persistedSearch;
-    const shouldAdoptPersistedSearch = searchInstanceChanged
-        || (persistedSearchChanged && !searchSyncRef.current.localSearches.has(persistedSearch));
-
-    useEffect(() => {
-        if (!searchInstanceChanged && !persistedSearchChanged) return;
-        searchSyncRef.current.instanceKey = searchInstanceKey;
-        searchSyncRef.current.persistedSearch = persistedSearch;
-        if (shouldAdoptPersistedSearch) {
-            if (searchInstanceChanged) searchSyncRef.current.localSearches.clear();
-            searchSyncRef.current.externalSearch = persistedSearch;
-            setSearch(persistedSearch);
-        } else if (persistedSearch === search) {
-            searchSyncRef.current.localSearches.clear();
-        }
-    }, [persistedSearch, persistedSearchChanged, search, searchInstanceChanged, searchInstanceKey, shouldAdoptPersistedSearch]);
 
     const changeSearch = (nextSearch: string) => {
         searchSyncRef.current.localSearches.add(nextSearch);
@@ -446,7 +438,24 @@ export function ScreenerWidget({
     const sort = useMemo(() => `${sortField}:${sortOrder}`, [sortField, sortOrder]);
 
     useEffect(() => {
-        if (shouldAdoptPersistedSearch || (searchSyncRef.current.externalSearch !== null && search !== searchSyncRef.current.externalSearch)) return;
+        const searchSync = searchSyncRef.current;
+        const instanceChanged = searchSync.instanceKey !== searchInstanceKey;
+        if (instanceChanged || searchSync.persistedSearch !== persistedSearch) {
+            searchSync.instanceKey = searchInstanceKey;
+            searchSync.persistedSearch = persistedSearch;
+            if (instanceChanged || !searchSync.localSearches.has(persistedSearch)) {
+                if (instanceChanged) searchSync.localSearches.clear();
+                searchSync.externalSearch = persistedSearch;
+                setSearch(persistedSearch);
+                // This effect still sees the previous search buffer.
+                return;
+            }
+            if (persistedSearch === search) {
+                searchSync.localSearches.clear();
+            }
+        }
+
+        if (searchSync.externalSearch !== null && search !== searchSync.externalSearch) return;
         if (!widgetLocation) return;
 
         const currentConfig = widgetLocation.widget.config || {};
@@ -480,7 +489,7 @@ export function ScreenerWidget({
         }
 
         updateWidget(widgetLocation.dashboardId, widgetLocation.tabId, id, { config: nextConfig });
-    }, [activeColumnIds, activeFilters, activeScreenId, advancedFilterGroup, customScreens, id, market, search, shouldAdoptPersistedSearch, sortField, sortOrder, updateWidget, viewMode, widgetLocation]);
+    }, [activeColumnIds, activeFilters, activeScreenId, advancedFilterGroup, customScreens, id, market, persistedSearch, search, searchInstanceKey, sortField, sortOrder, updateWidget, viewMode, widgetLocation]);
 
     const {
         data: screenerData,

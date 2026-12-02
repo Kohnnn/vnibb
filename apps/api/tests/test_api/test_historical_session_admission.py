@@ -8,11 +8,31 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 from vnibb.api.v1 import equity
 from vnibb.core.price_units import persisted_price_record
 from vnibb.models.news import CompanyEvent
 from vnibb.models.stock import Stock, StockPrice
 from vnibb.services.mongo_market_data_service import MongoMarketDataService
+
+
+@pytest.fixture
+async def test_db(test_db, test_engine):
+    if test_engine.dialect.name != "postgresql":
+        yield test_db
+        return
+
+    # Keep explicit commits visible to the route without leaking rows into
+    # the next case on the shared, migrated PostgreSQL test schema.
+    async with test_engine.connect() as connection:
+        transaction = await connection.begin()
+        try:
+            async with AsyncSession(
+                bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint"
+            ) as session:
+                yield session
+        finally:
+            await transaction.rollback()
 
 
 @pytest.fixture(autouse=True)
@@ -54,9 +74,9 @@ def mount_retained_prices(monkeypatch, docs):
     monkeypatch.setattr(equity, "get_mongo_market_data_service", lambda: reader)
 
 
-async def historical(client, start, end, *, adjustment="adjusted", interval="1D"):
+async def historical(client, start, end, *, adjustment="adjusted", interval="1D", symbol="XYZ"):
     response = await client.get("/api/v1/equity/historical", params={
-        "symbol": "XYZ", "start_date": start, "end_date": end,
+        "symbol": symbol, "start_date": start, "end_date": end,
         "interval": interval, "adjustment_mode": adjustment,
     })
     assert response.status_code == 200, response.text
@@ -73,7 +93,7 @@ async def test_retained_rejections_and_same_session_replacement(client, test_db,
     docs = [retained_bar(day) for day in weekdays if day not in {hole, gap}]
     docs.append(retained_bar(hole, "unknown"))
     docs.append(retained_bar(hole, "unknown", volume=100))
-    docs.append(retained_bar(gap, open=1100, high=1120, low=990))
+    docs.append(retained_bar(gap, open=1100, high=1120, low=990, adjusted_close=None))
     mount_retained_prices(monkeypatch, docs)
 
     unresolved = await historical(client, start, end)
@@ -104,14 +124,26 @@ async def test_retained_rejections_and_same_session_replacement(client, test_db,
     assert meta["unresolved_excluded_dates"] == []
     assert meta["unresolved_session_count"] == meta["missing_session_count"] == 0
     assert meta["calendar_verified"] is True
-    assert meta["session_basis"] == "adjusted"
+    assert meta["session_basis"] == "mixed"
     assert meta["completeness_status"] == "complete"
     assert meta["source_counts"] == {"mongo": 39, "db": 1}
     assert len(replaced["data"]) == 40
+    # Same retained sessions as an index-point benchmark: raw points, no share basis.
+    mount_retained_prices(monkeypatch, [
+        retained_bar(day, "index_points", symbol="VNINDEX", adjusted_close=None) for day in weekdays
+    ])
+    benchmark = await historical(client, start, end, symbol="VNINDEX")
+    assert benchmark["meta"]["session_basis"] == "not_applicable"
+    assert benchmark["meta"]["expected_session_dates"] == [day.isoformat() for day in weekdays]
+    assert len(benchmark["data"]) == 40
+    assert all(row["price_unit"] == "index_points" and not row["adjustment_applied"] for row in benchmark["data"])
 
     # Keep the transport seam executable: Jest reads this exact serialized route output.
     if replay_path := os.environ.get("VNIBB_HISTORY_CONTRACT_REPLAY"):
-        Path(replay_path).write_text(json.dumps({"unresolved": unresolved, "replaced": replaced}), encoding="utf-8")
+        Path(replay_path).write_text(
+            json.dumps({"unresolved": unresolved, "replaced": replaced, "benchmark": benchmark}),
+            encoding="utf-8",
+        )
 
 
 @pytest.mark.asyncio

@@ -202,29 +202,143 @@ test('ratio empty state is an explanatory empty, not an error', async ({ page })
   await expect(widget.getByRole('button', { name: /try again/i })).toHaveCount(0);
 });
 
-test('workspace health discloses partial freshness and the validated price date', async ({ page }) => {
+test('workspace health names separate raw, usable and validated maxima without claiming continuity', async ({ page }) => {
   await mount(page, [{ type: 'key_metrics' }]);
   await baseRoutes(page, {
+    // Only the raw maximum advances; the old wire reason stays absent while
+    // the additive flag qualifies this observation in the current dashboard.
     '/market/freshness': (route) => route.fulfill(json({
-      timestamp: '2026-11-01T07:00:00Z',
-      overall: 'partial',
+      timestamp: '2026-11-25T03:00:00Z',
+      overall: 'stale',
       buckets: [{
-        label: 'Prices', status: 'partial', reason: 'latest_sync_unsettled',
-        raw_last_data_date: '2026-11-01', settled_last_data_date: '2026-10-31',
-        age_days: 2, last_data_date: '2026-10-31', detail: 'settling window', scope: 'hose_quotes',
+        label: 'Foreign trading', status: 'stale', reason: null, raw_ahead_of_validation: true,
+        timestamp_basis: 'trade_date', value_basis: 'ict_date',
+        scope: 'validated_trade_dates', age_basis: 'market_sessions',
+        // Current wire: `raw_last_data_date` is the usable alias every older
+        // bundle reads, and the unrestricted maximum is additive.
+        raw_last_data_date: '2026-11-20', latest_raw_data_date: '2026-11-24',
+        usable_last_data_date: '2026-11-20',
+        settled_last_data_date: '2026-11-20', last_data_date: '2026-11-20',
+        age_days: 3,
+        detail: 'Newer raw rows were not validated by the evidence examined; no continuity is implied.',
       }],
     })),
   });
 
   await page.goto('/dashboard?dashboard=states-dashboard&tab=states-tab');
-  const health = page.getByRole('button', { name: /^Workspace health:/ });
+  const health = page.getByRole('button', { name: 'Workspace health: Delayed' });
   await health.click();
   const details = page.getByRole('region', { name: 'Workspace health details' });
-  const prices = details.getByRole('listitem').filter({ hasText: 'Prices (hose quotes):' });
-  await expect(prices.getByText(/current through 2026-11-01; validated through 2026-10-31/)).toBeVisible();
-  await expect(prices.getByText('settling window')).toBeVisible();
+  const foreign = details.getByRole('listitem').filter({ hasText: 'Foreign trading (validated trade dates):' });
+
+  // Independent maxima are named exactly; none is inferred from another.
+  await expect(foreign).toContainText(
+    'latest raw 2026-11-24 · latest validated 2026-11-20 · latest usable 2026-11-20',
+  );
+  // The validated receipt's own measured age is shown with its date and unit.
+  await expect(foreign).toContainText('Measured age 2026-11-20: 3 sessions old');
+  await expect(foreign.locator('time[datetime="2026-11-20"]')).toBeVisible();
+  // No "current through"/"validated through" continuity language anywhere.
+  await expect(foreign).not.toContainText(/through/);
+  await expect(foreign).not.toContainText(/unknown age/);
+  await expect(foreign).toContainText('Delayed');
+  await expect(foreign.getByText(
+    'Newer raw rows were not validated by the evidence examined; no continuity is implied.',
+  )).toBeVisible();
+
   await page.keyboard.press('Escape');
   await expect(health).toBeFocused();
+});
+
+test('pipeline health expires scheduler evidence on a slow browser clock', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-11-25T02:58:00Z') });
+  const source = {
+    description: 'Stored observations', timestamp_basis: 'time',
+    scope: 'daily_observations', fetched_at: null, last_updated: null,
+    age_days: null, status: 'unknown', next_sync: 'Daily 09:00 UTC',
+    schedule_status: 'running', source_eligibility: 'active',
+    worker_heartbeat_at: '2026-11-25T03:00:00Z',
+  };
+  let requests = 0;
+  let completeRefresh!: () => void;
+  const refreshGate = new Promise<void>((resolve) => { completeRefresh = resolve; });
+  await baseRoutes(page, {
+    '/market/data-sources/freshness': async (route) => {
+      if (++requests === 1) await page.clock.fastForward(8_000);
+      else await refreshGate;
+      await route.fulfill(json({
+        timestamp: '2026-11-25T03:00:08Z', evidence_read_ms: 8_000, overall: 'stale', sources: [
+          // The worker lease and the job-group trigger are separate clocks.
+          // `schedule_expires_at` bounds the heartbeat alone, so this row keeps
+          // its running state after its trigger comes due.
+          { ...source, key: 'screener_snapshot', label: 'Screener snapshot',
+            scheduled_next_run_at: '2026-11-25T03:00:13Z',
+            schedule_expires_at: '2026-11-25T03:01:30Z' },
+          // A worker whose own lease lapsed before the response was produced.
+          { ...source, key: 'daily_prices', label: 'Daily prices',
+            worker_heartbeat_at: '2026-11-25T02:58:00Z',
+            schedule_expires_at: '2026-11-25T02:59:30Z' },
+          // Corporate-action storage is its own clock, not an event status.
+          { ...source, key: 'company_events', label: 'Corporate actions',
+            schedule_status: 'unknown', source_eligibility: 'active',
+            event_timing: 'upcoming', scope: 'scheduled_events',
+            timestamp_basis: 'event_date', last_updated: '2027-02-23T00:00:00',
+            event_storage_last_written_at: '2026-11-25T02:45:00Z' },
+        ],
+      }));
+    },
+  });
+
+  await page.goto('/settings');
+  const prices = page.getByRole('row').filter({ hasText: 'Daily prices' });
+  const screener = page.getByRole('row').filter({ hasText: 'Screener snapshot' });
+  const expired = 'Scheduler evidence expired; current scheduler state unknown';
+  await expect(prices.getByText(expired)).toBeVisible();
+  await expect(prices.getByText(/Next job-group trigger/)).toHaveCount(0);
+  await expect(screener.getByText(/Next job-group trigger.*not a source guarantee/)).toBeVisible();
+  // Waiting past the recorded trigger drops it, while the worker lease that
+  // `schedule_expires_at` bounds is still open.
+  await page.clock.fastForward(6_000);
+  await expect(screener.getByText('Scheduler running; next job-group trigger unknown')).toBeVisible();
+  await expect(screener.getByText(/Next job-group trigger/)).toHaveCount(0);
+  await expect(screener.getByText(/Scheduler evidence expired/)).toHaveCount(0);
+  await expect(screener.getByText(/Configured cadence/)).toBeVisible();
+  // Storage evidence renders beside the calendar date without becoming health.
+  const events = page.getByRole('row').filter({ hasText: 'Corporate actions' });
+  await expect(events.getByText('Latest storage write 2026-11-25 02:45 UTC')).toBeVisible();
+  await expect(events.getByText('Not a sync measurement')).toBeVisible();
+
+  // The actual React Query hook receives the same server snapshot again.
+  // A new local receipt must not make either expired trigger current.
+  const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+  // `isFetching` alone cannot distinguish a real refetch from a local-only
+  // update, so wait for the request itself. Registered before the click: the
+  // second GET is the refresh, and it is the one held at `refreshGate`.
+  const refreshResponse = page.waitForResponse((response) => {
+    const { pathname } = new URL(response.url());
+    return pathname === '/api/v1/market/data-sources/freshness'
+      && response.request().method() === 'GET'
+      && response.ok();
+  });
+  // A throwing click or disabled-state assertion must not leave this waiter
+  // pending unhandled: the `finally` releases the gate and the error rethrows
+  // before the await below.
+  refreshResponse.catch(() => {});
+  try {
+    await refresh.click();
+    await expect(refresh).toBeDisabled();
+  } finally {
+    completeRefresh();
+  }
+  await refreshResponse;
+  await expect(refresh).toBeEnabled();
+  // The identical snapshot keeps its own clock: the trigger stays past, the
+  // worker lease is unchanged, and no refresh revives either.
+  await expect(screener.getByText('Scheduler running; next job-group trigger unknown')).toBeVisible();
+  await expect(screener.getByText(/Next job-group trigger/)).toHaveCount(0);
+  await expect(prices.getByText(expired)).toBeVisible();
+  await page.clock.fastForward(85_000);
+  await expect(screener.getByText(expired)).toBeVisible();
 });
 
 test('empty dataset keeps the shell alive instead of tripping the route error boundary', async ({ page }) => {

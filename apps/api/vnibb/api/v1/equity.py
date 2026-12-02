@@ -123,8 +123,30 @@ from vnibb.services.foreign_flow_coverage import (
     provider_row_limit,
     requested_session_dates,
 )
-from vnibb.services.fundamental_valuation import admit_fundamental_snapshot, fundamental_valuation_unavailable_reason
-from vnibb.services.market_session import expected_market_session, verified_market_closure
+from vnibb.services.fundamental_valuation import (
+    CAGR_REQUIRED_SPAN_YEARS,
+    DATASET_CASH_FLOW,
+    VARIANT_YEAR_SUFFIX,
+    admit_fundamental_snapshot,
+    fundamental_valuation_unavailable_reason,
+)
+from vnibb.services.fundamental_valuation import (
+    SCHEMA_VERSION as FUNDAMENTAL_SCHEMA_VERSION,
+)
+from vnibb.services.intraday_availability import (
+    CoveredTradeWindow,
+    Delivery,
+    FEED_ERROR_COPY,
+    FeedStatus,
+    depth_observation,
+    intraday_feed,
+    latest_trade_observation,
+    observation_time,
+    provider_feed_failure,
+)
+from vnibb.services.market_session import (
+    expected_market_session, intraday_market_session, verified_market_closure,
+)
 from vnibb.services.mongo_market_data_service import MongoReadRows, get_mongo_market_data_service
 from vnibb.services.news_service import get_company_news_rows
 from vnibb.services.vietcap_client import VietcapClient
@@ -1971,6 +1993,66 @@ def _usable_historical_ohlc(row: EquityHistoricalData) -> bool:
         all(math.isfinite(value) and value > 0 for value in (row.open, row.high, row.low, row.close))
         and row.low <= min(row.open, row.close)
         and row.high >= max(row.open, row.close)
+    )
+
+
+def _historical_volume_basis(row: EquityHistoricalData) -> tuple[Any, ...]:
+    # An unused adjusted_close does not change the effective raw bar.
+    raw_close = row.raw_close
+    if raw_close is None and not row.adjustment_applied:
+        raw_close = row.close
+    return (
+        row.symbol, row.time, row.price_unit,
+        row.open, row.high, row.low, row.close,
+        row.adjustment_mode, row.adjustment_applied, row.adjustment_factor, raw_close,
+    )
+
+
+def _preserve_same_bar_volume(
+    winner: EquityHistoricalData, alternatives: list[tuple[str, EquityHistoricalData]],
+) -> EquityHistoricalData:
+    """Enrich a price winner using already-admitted rows and their actual reader names."""
+    if winner.volume is not None or not winner.symbol.strip():
+        return winner
+    expected_unit = "index_points" if is_index_symbol(winner.symbol) else "VND"
+    if winner.price_unit != expected_unit or not all(
+        math.isfinite(price) for price in (winner.open, winner.high, winner.low, winner.close)
+    ):
+        return winner
+    if winner.adjustment_applied and (winner.raw_close is None or winner.adjustment_factor is None):
+        return winner
+
+    basis = _historical_volume_basis(winner)
+    best: tuple[int, str, str, int] | None = None
+    for reader, donor in alternatives:
+        if donor.volume is None or _historical_volume_basis(donor) != basis:
+            continue
+        resolution_source = (donor.volume_resolution_source or "").strip() or reader
+        source = (
+            (donor.volume_source or "").strip()
+            or (donor.price_source or "").strip()
+            or donor._retained_volume_source
+            or resolution_source
+        )
+        # Resolve same-reader disagreements without depending on input order.
+        rank = (
+            _HISTORICAL_SOURCE_RANK.get(resolution_source, len(_HISTORICAL_SOURCE_RANK)),
+            resolution_source,
+            source,
+            donor.volume,
+        )
+        if best is None or rank < best:
+            best = rank
+    if best is None:
+        return winner
+
+    _, resolution_source, source, volume = best
+    return winner.model_copy(
+        update={
+            "volume": volume,
+            "volume_source": source,
+            "volume_resolution_source": resolution_source,
+        }
     )
 
 
@@ -4585,7 +4667,7 @@ async def get_historical_prices(
                 interval,
                 exc,
             )
-    merged, source_counts = _merge_historical_rows(source_rows)
+    merged, source_counts = _merge_historical_rows(source_rows, preserve_volume=True)
     # Prefer candidate-level evidence over the rows that survived conversion.
     exclusion_sources = [
         (name, rows) for name, rows in source_rows

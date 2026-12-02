@@ -898,15 +898,15 @@ Pass/fail rule:
 
 DNSE LightSpeed API access is signed REST (`X-Signature` = HMAC-SHA256 over
 `(request-target)`, `Date` and a per-request `nonce`; a clock more than ±1 minute
-off is rejected). The provider lives in `apps/api/vnibb/providers/dnse.py` and is
-**disabled by default**: `dnse_get` refuses to run unless `DNSE_ENABLED=true`.
+off is rejected). The transport in `apps/api/vnibb/providers/dnse_daily.py`
+refuses before credentials or network access. The offline `dnse.py` adapter
+retains supplied observations and does not acquire data.
 
-Data-use rights are **unknown, not granted**: #232 records DNSE's terms as "Not
-found / Unknown" and #168 still requires a recorded storage and public-serving
-permission. This runbook documents the mechanism only; running it is an operator
-decision that needs that permission recorded first.
+Data-use rights are **unknown, not granted** (#232). Enabling acquisition
+requires written source-specific storage and public-serving permission, #168
+acceptance and a reviewed code change; `DNSE_ENABLED` cannot open the gate.
 
-What the import does, and does not, do:
+What the dormant daily importer can do once separately qualified:
 
 - Writes only `stock_prices` rows with `source='dnse_vnd'`, interval `1D`.
 - Prices arrive in thousand VND and are scaled once to VND through
@@ -919,36 +919,30 @@ What the import does, and does not, do:
   Vietcap or prior bar is never overwritten, restamped, or deleted.
 - Publishes `sync_status` rows (`sync_type='dnse_daily_prices'`): exactly one per
   run with the symbol list, window, imported/skipped counts and per-symbol error
-  codes, and one `status='failed'` row when the run is refused before it starts
-  (disabled or unconfigured client), whose `additional_data.refused` is a stable
-  token (`dnse_disabled` / `dnse_credentials_missing`). Error text is a status and
-  a short documented code, never an upstream response body or credential.
+  codes. After authorization, disabled or missing-credential configuration
+  failures attempt one failed receipt. Source-authorization refusal writes no
+  receipt and does not access a datastore. Errors do not include response
+  bodies or credentials.
 - Does not register a scheduler job, does not touch Mongo envelopes, and reports
   unknown tickers as `symbol_not_in_stocks` instead of inventing `stocks` rows.
 
-Run it bounded, from the release checkout on the host whose database you mean:
+The operator entrypoint is intentionally inert. `--help` explains the gate and
+exits 0; every other invocation writes the stable refusal reason to stderr and
+exits 2 before importing `vnibb`, reading credentials, opening a database
+session or making a network call:
 
 ```bash
-umask 077
-DNSE_ENABLED=true PYTHONPATH=apps/api python apps/api/scripts/import_dnse_daily.py \
-  --symbols VNM,FPT --start 2026-10-01 --end 2026-11-10 \
-  > "$PRIVATE_EVIDENCE/dnse-import.$(date -u +%Y%m%dT%H%M%SZ).json"
+PYTHONPATH=apps/api python apps/api/scripts/import_dnse_daily.py --help
+PYTHONPATH=apps/api python apps/api/scripts/import_dnse_daily.py \
+  --symbols VNM,FPT --start 2026-10-01 --end 2026-11-10
 ```
 
-Exit code 0 = every requested symbol completed; 1 = partial (per-symbol reasons
-are in the JSON); 2 = refused, meaning the client is disabled or unconfigured, in
-which case the reason is printed to stderr and a `status='failed'` receipt is still
-written. A rerun of the same window is idempotent and returns `imported: 0`, which
-is the cheap proof that the receipt is honest.
+Exit code 2 means `dnse_authorization_missing`; neither the CLI nor a direct
+call refused by the authorization gate acquires data or writes a receipt.
 
-**Rate limiting gap (accepted).** DNSE's OHLC allowance is 50,000/hour and
-100,000/day per API key. The client issues one GET per symbol per run and does
-not throttle. The boring choice here is to document the gap rather than add a
-sleep-and-budget layer: the documented invocation is a bounded, operator-run list
-of named symbols, so a full allowance needs ~50,000 symbols in one invocation —
-the universe is ~1,700. If this ever becomes a scheduled sweep, add a sequential
-token-bucket guard in `dnse.py` keyed on `X-RateLimit-*` headers and revisit the
-scheduler decision with the permission record.
+**Rate limiting gap.** This client has no quota enforcement. Before any later
+authorization, confirm the applicable allowance and admission limits. No DNSE
+scheduler job is registered.
 
 
 ## Read-only database readiness census (#167)

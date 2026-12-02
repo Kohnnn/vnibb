@@ -9,6 +9,7 @@ import { getAdaptiveRefetchInterval, POLLING_PRESETS } from './pollingPolicy';
 import { shouldRetryQuery } from './queryRetry';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import * as api from './api';
+import { shareDataSourcesFreshness } from './dataSourcesReceipt';
 import { queryKeys } from './queries/legacy';
 import { useVnstockSource } from './queries/common';
 import { useDataSources } from '@/contexts/DataSourcesContext';
@@ -243,13 +244,12 @@ export function useMarketFreshness(options?: { enabled?: boolean }) {
     });
 }
 
-// Phase 2 — Settings → Data Sources tab. Polls the public per-source
-// freshness endpoint so users can see when each backend table was last
-// refreshed and when the next scheduled sync will run.
+// Settings polls stored observation and scheduler evidence; it never starts a job.
 export function useDataSourcesFreshness(options?: { enabled?: boolean }) {
     return useQuery({
         queryKey: ['dataSourcesFreshness'],
         queryFn: () => api.getDataSourcesFreshness(),
+        structuralSharing: shareDataSourcesFreshness,
         enabled: options?.enabled !== false,
         staleTime: 5 * 60 * 1000,
         refetchInterval: 10 * 60 * 1000,

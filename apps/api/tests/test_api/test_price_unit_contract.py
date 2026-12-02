@@ -68,10 +68,20 @@ def test_ambiguous_legacy_provenance_never_guesses_from_magnitude(source):
     assert row["close"] == 0.5
 
 
-@pytest.mark.parametrize("source", ["dnse", "dnse_unknown", "dnse_vnd"])
+@pytest.mark.parametrize("source", ["dnse", "dnse_unknown"])
 def test_dnse_provenance_alone_cannot_certify_price_units(source: str) -> None:
     row = persisted_price_record(bar(source=source))
     assert row["price_unit"] == "unknown"
+    assert row["close"] == 0.5
+
+
+def test_dnse_vnd_marker_certifies_units_because_the_writer_proves_them() -> None:
+    # dnse_sync._price_rows only emits source="dnse_vnd" for bars it already
+    # normalized to price_unit="VND" (and skips any it could not prove), so the
+    # marker is evidence, not a guess from magnitude. Keep the ambiguous sources
+    # above unknown; this one is certified by construction.
+    row = persisted_price_record(bar(source="dnse_vnd"))
+    assert row["price_unit"] == "VND"
     assert row["close"] == 0.5
 
 

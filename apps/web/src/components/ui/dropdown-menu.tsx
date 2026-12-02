@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/lib/utils';
 import { ChevronRight, Check } from 'lucide-react';
@@ -10,9 +10,9 @@ type FocusDirection = 'first' | 'last';
 const DropdownMenuContext = createContext<{
     isOpen: boolean;
     menuId: string;
-    triggerRef: React.RefObject<HTMLElement | null>;
-    contentRef: React.RefObject<HTMLDivElement | null>;
-    focusDirection: React.RefObject<FocusDirection>;
+    registerTrigger: (node: HTMLElement | null) => void;
+    getTriggerNode: () => HTMLElement | null;
+    getFocusDirection: () => FocusDirection;
     openMenu: (direction?: FocusDirection) => void;
     closeMenu: (restoreFocus?: boolean) => void;
 } | null>(null);
@@ -47,12 +47,15 @@ function navigateMenu(event: React.KeyboardEvent, menu: HTMLElement) {
 export const DropdownMenu = ({ children }: { children: React.ReactNode }) => {
     const [isOpen, setIsOpen] = useState(false);
     const triggerRef = useRef<HTMLElement>(null);
-    const contentRef = useRef<HTMLDivElement>(null);
     const focusDirection = useRef<FocusDirection>('first');
     const menuId = useId();
 
+    const registerTrigger = useCallback((node: HTMLElement | null) => { triggerRef.current = node; }, []);
+    const getTriggerNode = useCallback(() => triggerRef.current, []);
+    const getFocusDirection = useCallback(() => focusDirection.current, []);
+
     const context = useMemo(() => ({
-        isOpen, menuId, triggerRef, contentRef, focusDirection,
+        isOpen, menuId, registerTrigger, getTriggerNode, getFocusDirection,
         openMenu: (direction: FocusDirection = 'first') => {
             focusDirection.current = direction;
             setIsOpen(true);
@@ -61,7 +64,7 @@ export const DropdownMenu = ({ children }: { children: React.ReactNode }) => {
             setIsOpen(false);
             if (restoreFocus) triggerRef.current?.focus();
         },
-    }), [isOpen, menuId]);
+    }), [isOpen, menuId, registerTrigger, getTriggerNode, getFocusDirection]);
 
     return (
         <DropdownMenuContext.Provider value={context}>
@@ -71,35 +74,49 @@ export const DropdownMenu = ({ children }: { children: React.ReactNode }) => {
 };
 
 type TriggerProps = React.ButtonHTMLAttributes<HTMLButtonElement> & { asChild?: boolean; children: React.ReactNode };
+type TriggerChildProps = React.HTMLAttributes<HTMLElement> & { disabled?: boolean; ref?: React.Ref<HTMLElement> };
 
 export const DropdownMenuTrigger = ({ children, asChild, onClick, onKeyDown, ...props }: TriggerProps) => {
     const context = useContext(DropdownMenuContext);
+    const registerTrigger = context?.registerTrigger;
+    const child = asChild && React.isValidElement<TriggerChildProps>(children) ? children : null;
+    const childRef = child?.props.ref;
+    const attachChild = useCallback((node: HTMLElement | null) => {
+        registerTrigger?.(node);
+        if (typeof childRef === 'function') {
+            const cleanup = childRef(node);
+            if (typeof cleanup === 'function') {
+                return () => {
+                    registerTrigger?.(null);
+                    cleanup();
+                };
+            }
+        } else if (childRef) {
+            childRef.current = node;
+        }
+    }, [registerTrigger, childRef]);
+
     if (!context) return null;
+    const { isOpen, menuId, openMenu, closeMenu } = context;
 
     const handleClick = (event: React.MouseEvent<HTMLElement>) => {
         event.stopPropagation();
-        if (context.isOpen) context.closeMenu(true);
-        else context.openMenu();
+        if (isOpen) closeMenu(true);
+        else openMenu();
     };
     const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
         if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
         event.preventDefault();
         event.stopPropagation();
-        context.openMenu(event.key === 'ArrowUp' ? 'last' : 'first');
+        openMenu(event.key === 'ArrowUp' ? 'last' : 'first');
     };
-    const aria = { 'aria-haspopup': 'menu' as const, 'aria-expanded': context.isOpen, 'aria-controls': context.menuId };
+    const aria = { 'aria-haspopup': 'menu' as const, 'aria-expanded': isOpen, 'aria-controls': menuId };
 
-    if (asChild && React.isValidElement(children)) {
-        const child = children as React.ReactElement<React.HTMLAttributes<HTMLElement> & { disabled?: boolean; ref?: React.Ref<HTMLElement> }>;
-        const childRef = child.props.ref;
+    if (child) {
         return React.cloneElement(child, {
             ...props,
             ...aria,
-            ref: (node: HTMLElement | null) => {
-                context.triggerRef.current = node;
-                if (typeof childRef === 'function') childRef(node);
-                else if (childRef) (childRef as React.MutableRefObject<HTMLElement | null>).current = node;
-            },
+            ref: attachChild,
             onClick: event => {
                 child.props.onClick?.(event);
                 onClick?.(event as React.MouseEvent<HTMLButtonElement>);
@@ -113,7 +130,7 @@ export const DropdownMenuTrigger = ({ children, asChild, onClick, onKeyDown, ...
         });
     }
 
-    return <button type="button" {...props} {...aria} ref={context.triggerRef as React.Ref<HTMLButtonElement>}
+    return <button type="button" {...props} {...aria} ref={registerTrigger}
         onClick={event => { onClick?.(event); if (!event.defaultPrevented) handleClick(event); }}
         onKeyDown={event => { onKeyDown?.(event); if (!event.defaultPrevented) handleKeyDown(event); }}>
         {children}
@@ -123,13 +140,14 @@ export const DropdownMenuTrigger = ({ children, asChild, onClick, onKeyDown, ...
 type ContentProps = React.HTMLAttributes<HTMLDivElement> & { align?: 'start' | 'center' | 'end' };
 
 export const DropdownMenuContent = ({ children, className = '', align = 'center', style, onKeyDown, ...props }: ContentProps) => {
-    const { isOpen, menuId, contentRef, triggerRef, focusDirection: focusDirectionRef, closeMenu } = useContext(DropdownMenuContext) ?? {};
+    const { isOpen, menuId, getTriggerNode, getFocusDirection, closeMenu } = useContext(DropdownMenuContext) ?? {};
+    const contentRef = useRef<HTMLDivElement>(null);
     const [position, setPosition] = useState<React.CSSProperties>({ position: 'fixed' });
 
     useLayoutEffect(() => {
         if (!isOpen) return;
-        const menu = contentRef?.current;
-        const trigger = triggerRef?.current;
+        const menu = contentRef.current;
+        const trigger = getTriggerNode?.();
         if (!menu || !trigger) return;
 
         const positionMenu = () => {
@@ -161,21 +179,21 @@ export const DropdownMenuContent = ({ children, className = '', align = 'center'
             window.removeEventListener('resize', positionMenu);
             window.removeEventListener('scroll', positionMenu, true);
         };
-    }, [isOpen, contentRef, triggerRef, align]);
+    }, [isOpen, getTriggerNode, align]);
 
     useLayoutEffect(() => {
         if (!isOpen) return;
-        const menu = contentRef?.current;
+        const menu = contentRef.current;
         const items = menu && menuItems(menu);
-        const first = focusDirectionRef?.current === 'last' ? items?.at(-1) : items?.[0];
+        const first = getFocusDirection?.() === 'last' ? items?.at(-1) : items?.[0];
         (first || menu)?.focus();
-    }, [isOpen, contentRef, focusDirectionRef]);
+    }, [isOpen, getFocusDirection]);
 
     useLayoutEffect(() => {
         if (!isOpen || !closeMenu) return;
         const handleOutside = (event: Event) => {
             const target = event.target as Node;
-            if (!contentRef?.current?.contains(target) && !triggerRef?.current?.contains(target)) closeMenu();
+            if (!contentRef.current?.contains(target) && !getTriggerNode?.()?.contains(target)) closeMenu();
         };
         const handleEscape = (event: KeyboardEvent) => {
             if (event.key === 'Escape') {
@@ -197,7 +215,7 @@ export const DropdownMenuContent = ({ children, className = '', align = 'center'
             document.removeEventListener('keydown', handleEscape, true);
             window.removeEventListener('popstate', handlePopState);
         };
-    }, [isOpen, contentRef, triggerRef, closeMenu]);
+    }, [isOpen, getTriggerNode, closeMenu]);
 
     if (!isOpen || typeof document === 'undefined') return null;
 

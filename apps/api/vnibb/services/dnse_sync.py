@@ -18,20 +18,28 @@ from datetime import UTC, date, datetime
 from math import isfinite
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from vnibb.providers import dnse_daily
 
-from vnibb.core.database import async_session_maker, engine
-from vnibb.core.price_units import normalize_price_record
-from vnibb.models.stock import Stock, StockPrice
-from vnibb.models.sync_status import SyncStatus
-from vnibb.providers import dnse
+
+def _session_maker():
+    """Resolve the DB session maker only after authorization; fixtures patch this."""
+    from vnibb.core.database import async_session_maker
+
+    return async_session_maker
+
+
+def _db_dialect():
+    """Resolve the engine dialect only after authorization; fixtures patch this."""
+    from vnibb.core.database import engine
+
+    return engine.dialect.name
+
 
 logger = logging.getLogger(__name__)
 
 
 def _dialect_insert():
-    if engine.dialect.name == "postgresql":
+    if _db_dialect() == "postgresql":
         from sqlalchemy.dialects.postgresql import insert
     else:
         from sqlalchemy.dialects.sqlite import insert
@@ -45,6 +53,7 @@ def _price_rows(symbol: str, stock_id: int, bars: list[dict[str, Any]]) -> list[
     rejects NaN/Infinity, and this is the last gate before ``StockPrice.close``,
     so a non-finite price can never be written even if a caller hand-builds bars.
     """
+    from vnibb.core.price_units import normalize_price_record
     rows = []
     for bar in bars:
         normalized = normalize_price_record({**bar, "symbol": symbol}, source="dnse")
@@ -52,7 +61,7 @@ def _price_rows(symbol: str, stock_id: int, bars: list[dict[str, Any]]) -> list[
             continue  # Never persist a bar whose scale could not be proven.
         prices = [normalized[field] for field in ("open", "high", "low", "close")]
         if not all(isfinite(float(value)) for value in prices):
-            raise dnse.ProviderError(
+            raise dnse_daily.ProviderError(
                 f"DNSE bar for {symbol} on {normalized['time']} has a non-finite price", "dnse"
             )
         rows.append({
@@ -72,16 +81,11 @@ def _price_rows(symbol: str, stock_id: int, bars: list[dict[str, Any]]) -> list[
     return rows
 
 
-async def _record_refusal(exc: dnse.DNSEConfigError, started: datetime, symbols: list[str],
+async def _record_refusal(exc: dnse_daily.DNSEConfigError, started: datetime, symbols: list[str],
                           start: date, end: date) -> None:
-    """Persist a failed receipt for a refused run; never mask the original error.
+    """Record configuration failures after authorization without masking them."""
+    from vnibb.models.sync_status import SyncStatus
 
-    The stderr of an operator's shell is gone by morning, so the durable row is
-    what makes a missing/revoked key a truthful unavailable state (#231). The
-    reason is ``exc.reason``, a stable token, never ``str(exc)``. If the database
-    is also unreachable — plausibly why config failed — log and let the caller
-    still see the ``DNSEConfigError``.
-    """
     receipt = {
         "sync_type": "dnse_daily_prices",
         "status": "failed",
@@ -90,7 +94,7 @@ async def _record_refusal(exc: dnse.DNSEConfigError, started: datetime, symbols:
         "window": {"start": start.isoformat(), "end": end.isoformat()},
     }
     try:
-        async with async_session_maker.begin() as session:
+        async with _session_maker().begin() as session:
             session.add(SyncStatus(
                 sync_type="dnse_daily_prices",
                 status="failed",
@@ -108,24 +112,33 @@ async def _record_refusal(exc: dnse.DNSEConfigError, started: datetime, symbols:
 async def sync_daily_prices(symbols: list[str], start: date, end: date) -> dict[str, Any]:
     """Insert missing DNSE daily bars and publish a SyncStatus receipt.
 
-    A misconfigured or disabled client fails the whole run before any write,
-    rather than recording one bogus per-symbol error for every ticker; the
-    refusal still leaves one ``status='failed'`` receipt behind. A single
-    symbol's fetch or persist failure is reported and the run continues.
+    Source authorization refusal performs no datastore work. After authorization,
+    a disabled or unconfigured provider attempts one failed receipt; per-symbol
+    failures are reported and the remaining symbols are processed.
     """
-    insert = _dialect_insert()
     started = datetime.now(UTC).replace(tzinfo=None)
     imported = skipped = 0
     errors: dict[str, str] = {}
     normalized = sorted({symbol.strip().upper() for symbol in symbols if symbol.strip()})
     try:
-        # Refuse before any per-symbol work or database access, so one run leaves
-        # exactly one receipt whether or not the tickers exist locally.
-        dnse.ensure_configured()
-    except dnse.DNSEConfigError as exc:
+        dnse_daily.ensure_configured()
+    except dnse_daily.DNSEAuthorizationError:
+        raise
+    except dnse_daily.DNSEConfigError as exc:
         await _record_refusal(exc, started, normalized, start, end)
         raise
-    async with async_session_maker() as session:
+
+    from sqlalchemy import select
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from vnibb.models.stock import Stock, StockPrice
+    from vnibb.models.sync_status import SyncStatus
+
+    maker = _session_maker()
+    if start > end:
+        raise ValueError("start must not be after end")
+    insert = _dialect_insert()
+    async with maker() as session:
         known = dict((await session.execute(
             select(Stock.symbol, Stock.id).where(Stock.symbol.in_(normalized))
         )).all())
@@ -134,11 +147,13 @@ async def sync_daily_prices(symbols: list[str], start: date, end: date) -> dict[
             errors[symbol] = "symbol_not_in_stocks"
             continue
         try:
-            bars = await dnse.fetch_daily_bars(symbol, start.isoformat(), end.isoformat())
+            bars = await dnse_daily.fetch_daily_bars(symbol, start.isoformat(), end.isoformat())
+            if any(not start <= bar["time"] <= end for bar in bars):
+                raise dnse_daily.ProviderError("DNSE OHLC session outside requested window", "dnse")
             rows = _price_rows(symbol, known[symbol], bars)
-        except dnse.DNSEConfigError:
-            raise  # Already receipted above; never write a second row for one run.
-        except dnse.ProviderError as exc:
+        except dnse_daily.DNSEConfigError:
+            raise
+        except dnse_daily.ProviderError as exc:
             # One bad symbol or unusable bar is reported, and the run continues:
             # it must never abort after earlier symbols already committed.
             errors[symbol] = str(exc)
@@ -146,7 +161,7 @@ async def sync_daily_prices(symbols: list[str], start: date, end: date) -> dict[
         if not rows:
             continue
         try:
-            async with async_session_maker.begin() as write_session:
+            async with maker.begin() as write_session:
                 inserted = (await write_session.execute(
                     insert(StockPrice)
                     .values(rows)
@@ -167,7 +182,7 @@ async def sync_daily_prices(symbols: list[str], start: date, end: date) -> dict[
         "skipped_existing": skipped,
         "errors": errors,
     }
-    async with async_session_maker.begin() as session:
+    async with maker.begin() as session:
         session.add(SyncStatus(
             sync_type="dnse_daily_prices",
             status=receipt["status"],
