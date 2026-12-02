@@ -12,6 +12,7 @@ build, Jest) plus backend `ruff` and `pytest`. Individual verification logs
 live in `docs/`.
 
 ## [Unreleased]
+- Keep dropdown focus, Matrix snapshot evidence handling, and Screener search persistence compatible with the updated React hooks checks (#241).
 - Separate configured cadence, observed job triggers and worker leases in Pipeline Health. Show corporate-action storage writes separately from event dates and distinguish raw, usable and validated foreign-flow dates without claiming continuity (#305).
 - Keep Foreign Trading and Ownership Summary within the selected session window, disclose missing and null-volume dates separately, and withhold totals when coverage or the exchange calendar is unverified (#249).
 - Record failed relative-strength calculations as scheduler failures instead of reporting success when calculation data is unavailable (#172).

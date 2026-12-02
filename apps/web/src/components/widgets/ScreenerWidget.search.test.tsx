@@ -15,17 +15,14 @@ jest.mock('@/lib/alertActivity', () => ({ recordAlertActivity: jest.fn() }));
 const updateWidget = jest.fn();
 let widgetConfig: Record<string, unknown> = {};
 const widgets: Array<{ id: string; type: string; config: Record<string, unknown> }> = [];
+const mockDashboard = { id: 'workspace', tabs: [{ id: 'tab', widgets }] };
+let mockActiveTabId = 'tab';
 
 jest.mock('@/contexts/DashboardContext', () => ({
   useDashboard: () => ({
-    state: {
-      dashboards: [{
-        id: 'workspace',
-        tabs: [{ id: 'tab', widgets }],
-      }],
-    },
-    activeDashboard: { id: 'workspace' },
-    activeTab: { id: 'tab' },
+    state: { dashboards: [mockDashboard] },
+    activeDashboard: mockDashboard,
+    activeTab: mockDashboard.tabs.find((tab) => tab.id === mockActiveTabId) ?? null,
     addWidget: jest.fn(),
     createDashboard: jest.fn(),
     createTab: jest.fn(),
@@ -41,6 +38,8 @@ const mockUseScreenerData = jest.mocked(useScreenerData);
 
 beforeEach(() => {
   widgetConfig = {};
+  mockActiveTabId = 'tab';
+  mockDashboard.tabs.length = 1;
   widgets.length = 0;
   widgets.push({ id: 'screener-1', type: 'screener', config: widgetConfig });
   updateWidget.mockReset();
@@ -127,6 +126,35 @@ test('a widget instance change adopts the persisted search exactly once', () => 
   const inputs = screen.getAllByLabelText('Filter screener results');
   expect(inputs[0]).toHaveValue('HPG');
   expect(inputs[1]).toHaveValue('FPT');
+});
+
+test('switching tabs with the same widget id scopes search sync and writes to the active tab', () => {
+  const otherWidget = { id: 'screener-1', type: 'screener', config: { search: '' } };
+  mockDashboard.tabs.push({ id: 'other-tab', widgets: [otherWidget] });
+
+  const { rerender } = render(<ScreenerWidget id="screener-1" config={widgetConfig} />);
+  const input = screen.getByLabelText('Filter screener results');
+  fireEvent.change(input, { target: { value: 'VCB' } });
+  updateWidget.mockClear();
+
+  mockActiveTabId = 'other-tab';
+  rerender(<ScreenerWidget id="screener-1" config={otherWidget.config} />);
+
+  expect(input).toHaveValue('');
+  expect(updateWidget.mock.calls.some(([, , , updates]) => updates.config.search === 'VCB')).toBe(false);
+
+  otherWidget.config = { search: 'VCB' };
+  rerender(<ScreenerWidget id="screener-1" config={otherWidget.config} />);
+  expect(input).toHaveValue('VCB');
+
+  fireEvent.change(input, { target: { value: 'FPT' } });
+  expect(updateWidget).toHaveBeenCalledWith(
+    'workspace',
+    'other-tab',
+    'screener-1',
+    expect.objectContaining({ config: expect.objectContaining({ search: 'FPT' }) }),
+  );
+  expect(updateWidget).not.toHaveBeenCalledWith('workspace', 'tab', 'screener-1', expect.anything());
 });
 
 test('an external persisted search replaces the live buffer without writing the old search back', () => {

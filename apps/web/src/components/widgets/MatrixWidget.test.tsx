@@ -110,12 +110,17 @@ it.each(['close inspector', 'switch tabs'])('clears the current snapshot when ev
   expect(matrixApi.create).toHaveBeenCalledTimes(1);
 });
 
-it('keeps a different safe snapshot visible when an earlier evidence request reports quarantine', async () => {
+it.each([
+  ['opening a different snapshot', 'safe-snapshot'],
+  ['reopening the same snapshot', snapshot.snapshot_id],
+])('ignores quarantine from an earlier evidence request after %s', async (_action, openedId) => {
   mockUser = { id: 'owner-a', provider: 'supabase' };
-  mockState.dashboards[0].tabs[0].widgets[0].config = { matrixView: { snapshotRefs: ['safe-snapshot'] } };
+  mockState.dashboards[0].tabs[0].widgets[0].config = { matrixView: { snapshotRefs: [openedId] } };
   const pending = Promise.withResolvers<MatrixEvidence[]>();
   jest.mocked(matrixApi.evidence).mockReturnValue(pending.promise);
-  jest.spyOn(matrixApi, 'snapshot').mockResolvedValue({ ...snapshot, synthetic: false, snapshot_id: 'safe-snapshot', cells: snapshot.cells.map((cell) => ({ ...cell, payload: { ...cell.payload, metrics: cell.payload.metrics?.map((metric) => ({ ...metric, display: 'Safe retained value' })) } })) });
+  const owned = { ...snapshot, synthetic: false };
+  jest.mocked(matrixApi.create).mockResolvedValue(owned);
+  jest.spyOn(matrixApi, 'snapshot').mockResolvedValue(openedId === owned.snapshot_id ? owned : { ...owned, snapshot_id: openedId });
   try {
     render(<MatrixWidget id="matrix" symbol="FPT" />);
     fireEvent.click(screen.getByRole('button', { name: 'Prepare peer scope' }));
@@ -124,15 +129,18 @@ it('keeps a different safe snapshot visible when an earlier evidence request rep
     fireEvent.click(await screen.findByRole('button', { name: 'Inspect FPT Profit quality' }));
     fireEvent.click(screen.getByRole('tab', { name: 'Evidence' }));
     fireEvent.click(screen.getByRole('button', { name: 'Close inspector' }));
-    fireEvent.change(screen.getByLabelText('Saved snapshot reference'), { target: { value: 'safe-snapshot' } });
+    fireEvent.change(screen.getByLabelText('Saved snapshot reference'), { target: { value: openedId } });
     fireEvent.click(screen.getByRole('button', { name: 'Open saved' }));
-    expect(await screen.findAllByText('Safe retained value')).toHaveLength(2);
+    const snapshotLabel = `Snapshot ${openedId} · revision ${owned.revision}`;
+    expect(await screen.findByText(snapshotLabel)).toBeInTheDocument();
+    expect(matrixApi.snapshot).toHaveBeenCalledWith(openedId);
     await act(async () => {
       pending.reject(new APIError('Sector values lack verified original evidence.', 409, 'Conflict', { code: 'matrix_snapshot_evidence_unverified', snapshot_ids: ['snapshot-1'], matrix_id: 'matrix-1' }));
       await pending.promise.catch(() => undefined);
     });
     expect(screen.getByRole('table', { name: 'Company research Matrix' })).toBeInTheDocument();
-    expect(screen.getAllByText('Safe retained value')).toHaveLength(2);
+    expect(screen.getByText(snapshotLabel)).toBeInTheDocument();
+    expect(screen.getAllByText('9,007,199,254,740,993.125 VND')).toHaveLength(2);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   } finally {
     mockState.dashboards[0].tabs[0].widgets[0].config = {};

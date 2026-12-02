@@ -142,6 +142,26 @@ describe('DropdownMenu', () => {
         expect(screen.queryByRole('menu')).not.toBeInTheDocument()
     })
 
+    test('keeps an asChild callback ref attached across toggles and runs its cleanup on unmount', () => {
+        const cleanup = jest.fn()
+        const ref = jest.fn((node: HTMLButtonElement | null) => node ? cleanup : undefined)
+        const { unmount } = render(<DropdownMenu>
+            <DropdownMenuTrigger asChild><button type="button" ref={ref}>Actions</button></DropdownMenuTrigger>
+            <DropdownMenuContent><DropdownMenuItem>Action</DropdownMenuItem></DropdownMenuContent>
+        </DropdownMenu>)
+        const trigger = screen.getByRole('button', { name: 'Actions' })
+
+        fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+        fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Action' }), { key: 'Escape' })
+        expect(trigger).toHaveFocus()
+        expect(ref.mock.calls).toEqual([[trigger]])
+        expect(cleanup).not.toHaveBeenCalled()
+
+        unmount()
+        expect(cleanup).toHaveBeenCalledTimes(1)
+        expect(ref).not.toHaveBeenCalledWith(null)
+    })
+
     test('composes asChild handlers and closes for outside pointer and browser history navigation', () => {
         const childClick = jest.fn()
         render(<DropdownMenu>
